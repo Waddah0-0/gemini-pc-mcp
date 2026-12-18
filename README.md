@@ -23,7 +23,7 @@ https://github.com/user-attachments/assets/87447992-0320-424f-8d01-abf7d97dbeda
 ## What you can use it for
 
 - **Control your PC from your phone.** Ask Gemini on mobile to grab a file from your Desktop and summarize it, check if a long script or build finished, kill a frozen app, adjust volume or brightness, or lock your screen.
-- **Hands-off multi-app GUI tasks.** Gemini sees your screen, moves and clicks the mouse, and types text or shortcuts. Windows additionally provides native UI Automation and a screen-edge activity overlay; Linux/X11 currently uses XTEST input and X11 screen/window APIs.
+- **Hands-off multi-app GUI tasks.** Gemini sees your screen, moves and clicks the mouse, and types text or shortcuts. Windows provides native UI Automation and a screen-edge activity overlay; Linux/X11 provides XTEST input, X11 screen/window APIs, and a native glowing-edge overlay.
 - **Quiet background work.** File reads, edits, searches, shell commands, interactive terminal sessions, process checks, and clipboard updates run without moving your mouse or stealing focus.
 - **Everyday PC cleanup and dev tasks.** Sort Downloads, search folders for specific docs, inspect local `.png`/`.jpg` images directly, check why RAM is full, or run `git` and build commands remotely.
 
@@ -103,7 +103,9 @@ cd gemini-pc-mcp
 go build -ldflags="-s -w" -o bin/gemini-pc-mcp ./cmd/gemini-pc-mcp
 ```
 
-Linux GUI control requires an active X11 session and the XTEST extension. Install `at-spi2-core` and the toolkit accessibility bridge for semantic UI inspection; support depends on each application exposing its accessibility tree. Chromium-based browsers may need to be launched with `--force-renderer-accessibility` to expose web contents. Install `xclip` for clipboard access and text typing. `notify-send`, `playerctl`, `wpctl`, and `brightnessctl` are optional for their corresponding desktop features. Wayland desktop control, the tray icon, and the activity overlay are not currently supported on Linux. Run `gemini-pc-mcp doctor` from the logged-in desktop session to check connectivity.
+Linux GUI control requires an active X11 session and the XTEST extension. Install `at-spi2-core` and the toolkit accessibility bridge for semantic UI inspection; support depends on each application exposing its accessibility tree. Chromium-based browsers may need to be launched with `--force-renderer-accessibility` to expose web contents. Install `xclip` for clipboard access and text typing. `notify-send`, `playerctl`, `wpctl`, and `brightnessctl` are optional for their corresponding desktop features. Wayland desktop control and tray support are not currently available on Linux; the activity overlay is also unavailable because Wayland does not permit an ordinary application to create a compositor-independent global overlay. Run `gemini-pc-mcp doctor` from the logged-in desktop session to check connectivity.
+
+On X11, the activity overlay uses an override-redirect, click-through SHAPE window and a 32-bit ARGB visual when available. It matches the Windows blue-to-violet edge, breathing timing, 340x36 status pill, and 4-32 px thickness configuration. A compositorless or 24-bit display falls back to a solid SHAPE border. X11 has no equivalent to Windows `WDA_EXCLUDEFROMCAPTURE`; root/window screen capture may therefore include the overlay on some capture paths. Wayland sessions gracefully fall back to no overlay.
 
 Screen captures also include local OCR text when Tesseract OCR and English language data are installed and `tesseract` is on `PATH`. On Debian/Ubuntu, install them with `sudo apt install tesseract-ocr tesseract-ocr-eng`. On Windows, install Tesseract OCR with English data and make `tesseract.exe` available on `PATH`. OCR is performed locally; if the executable or language data is unavailable, the screenshot still returns and reports the OCR error.
 
@@ -179,7 +181,7 @@ Read-only MCP resources: `host://system/summary`, `host://windows/open`, `host:/
 
 ## Configuration and CLI
 
-Run `gemini-pc-mcp init` to generate a config file in your user config directory, or see [config.example.yaml](config.example.yaml) for all options (`ui.overlay_mode: "gui" | "all"`, `ui.border_color`, `ui.smooth_mouse`, `ui.tray_enabled`, path rules, and rate limits). Overlay and tray options currently apply to Windows only.
+Run `gemini-pc-mcp init` to generate a config file in your user config directory, or see [config.example.yaml](config.example.yaml) for all options (`ui.overlay_mode: "gui" | "all"`, `ui.border_color`, `ui.smooth_mouse`, `ui.tray_enabled`, path rules, and rate limits). The overlay is available on Windows and X11; the tray is Windows-only.
 
 ```text
 gemini-pc-mcp start    Run the MCP server (--transport, --tunnel, --public-url, --profile, --tray, --no-overlay, --no-smooth-mouse)
@@ -207,7 +209,7 @@ flowchart LR
 
 ## Platform status & contributing
 
-Windows is fully implemented using pure Go and Win32 syscalls (no CGo). Linux supports X11 screen capture, XTEST mouse/keyboard input, EWMH window management, AT-SPI accessibility inspection when exposed by the desktop and application, system/process information, and supported desktop integrations. Wayland control, tray, and overlay are not implemented on Linux. Other operating systems use fallback stubs. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+Windows is fully implemented using pure Go and Win32 syscalls (no CGo). Linux supports X11 screen capture, XTEST mouse/keyboard input, EWMH window management, the screen-edge activity overlay, AT-SPI accessibility inspection when exposed by the desktop and application, system/process information, and supported desktop integrations. Wayland control and tray support are not implemented on Linux. Other operating systems use fallback stubs. See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
 
 ## License
 
