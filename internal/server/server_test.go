@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -96,7 +97,7 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 		t.Fatalf("expected >= 24 Phase 1+2 tools, got %d", len(listRes.Tools))
 	}
 
-	// Test screen_info & screen_capture (native Windows GDI JPEG).
+	// Test screen_info and the screen_capture image plus temporary file path.
 	dispRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "screen_info",
 		Arguments: map[string]any{},
@@ -112,8 +113,23 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 	if err != nil || capRes.IsError {
 		t.Fatalf("screen_capture failed: err=%v res=%+v", err, capRes)
 	}
-	if len(capRes.Content) < 2 {
-		t.Fatalf("expected ImageContent + TextContent from screen_capture, got %d items", len(capRes.Content))
+	if len(capRes.Content) != 2 {
+		t.Fatalf("expected a temporary path and ImageContent from screen_capture, got %d items", len(capRes.Content))
+	}
+	pathContent, ok := capRes.Content[0].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected a text path from screen_capture, got %#v", capRes.Content[0])
+	}
+	path, _, found := strings.Cut(strings.TrimPrefix(pathContent.Text, "Screenshot saved to temporary file: "), ". Use fs_read")
+	if !found {
+		t.Fatalf("screen_capture returned no usable temporary path: %q", pathContent.Text)
+	}
+	defer os.Remove(path)
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("screen_capture temporary file is not accessible: %v", err)
+	}
+	if image, ok := capRes.Content[1].(*mcp.ImageContent); !ok || image.MIMEType != "image/jpeg" || len(image.Data) == 0 {
+		t.Fatalf("expected a non-empty image/jpeg result, got %#v", capRes.Content[1])
 	}
 
 	// Test window_list.
@@ -668,9 +684,13 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 			Arguments: map[string]any{"session_id": pollID},
 		})
 	}()
+	delayedCommand := "ping -n 2 127.0.0.1 >nul & echo poll-ready"
+	if runtime.GOOS != "windows" {
+		delayedCommand = "sleep 1; echo poll-ready"
+	}
 	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "shell_session_send",
-		Arguments: map[string]any{"session_id": pollID, "input": "ping -n 2 127.0.0.1 >nul & echo poll-ready", "wait_ms": 50},
+		Arguments: map[string]any{"session_id": pollID, "input": delayedCommand, "wait_ms": 50},
 	}); err != nil || res.IsError {
 		t.Fatalf("shell_session_send delayed command failed: err=%v res=%+v", err, res)
 	}

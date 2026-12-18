@@ -1,4 +1,4 @@
-//go:build !windows
+//go:build !windows && !linux
 
 package platform
 
@@ -13,7 +13,7 @@ import (
 
 type otherBackend struct{}
 
-// New returns the fallback non-Windows Platform implementation.
+// New returns the fallback implementation for unsupported operating systems.
 func New() Platform {
 	return &otherBackend{}
 }

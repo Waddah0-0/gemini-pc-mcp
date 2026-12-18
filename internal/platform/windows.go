@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"os"
 	"os/user"
@@ -329,10 +328,6 @@ func listFixedDisks() []DiskInfo {
 		}
 	}
 	return disks
-}
-
-func round1(v float64) float64 {
-	return math.Round(v*10) / 10
 }
 
 func localIPs() []string {

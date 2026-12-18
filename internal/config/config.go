@@ -29,7 +29,7 @@ type Config struct {
 	UI     UIConfig     `yaml:"ui"`
 }
 
-// UIConfig configures the visual screen-edge overlay, system tray, and smooth mouse animation.
+// UIConfig configures optional desktop overlay, system tray, and smooth mouse animation.
 type UIConfig struct {
 	OverlayEnabled  *bool  `yaml:"overlay_enabled"`
 	OverlayMode     string `yaml:"overlay_mode"` // "gui" (default) or "all"
@@ -40,7 +40,7 @@ type UIConfig struct {
 	IdleHideSec     int    `yaml:"idle_hide_sec"`
 }
 
-// TrayActive returns whether the Windows system tray icon is enabled (defaults false unless --tray or config).
+// TrayActive returns whether the system tray icon is enabled (defaults false unless --tray or config).
 func (u UIConfig) TrayActive() bool {
 	if u.TrayEnabled == nil {
 		return false
@@ -99,7 +99,7 @@ type PolicyConfig struct {
 	AuditLogPath           string   `yaml:"audit_log_path"`
 }
 
-// DataDir returns the default application data directory (e.g. %LOCALAPPDATA%\gemini-pc-mcp).
+// DataDir returns the platform-appropriate application data directory.
 func DataDir() (string, error) {
 	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
 		return filepath.Join(localAppData, AppName), nil

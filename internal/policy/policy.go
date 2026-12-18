@@ -194,10 +194,19 @@ func (e *Engine) CheckPath(target string, write bool) error {
 			return fmt.Errorf("%w: %s is outside allowed_paths", ErrPathDenied, target)
 		}
 	}
-	if write && e.cfg.Profile == config.ProfileBalanced && runtime.GOOS == "windows" {
-		if winDir := os.Getenv("WINDIR"); winDir != "" {
-			if normWin, err := normalizePath(winDir); err == nil && pathHasPrefix(norm, normWin) {
-				return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, winDir)
+	if write && e.cfg.Profile == config.ProfileBalanced {
+		switch runtime.GOOS {
+		case "windows":
+			if winDir := os.Getenv("WINDIR"); winDir != "" {
+				if normWin, err := normalizePath(winDir); err == nil && pathHasPrefix(norm, normWin) {
+					return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, winDir)
+				}
+			}
+		case "linux":
+			for _, protected := range []string{"/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr"} {
+				if pathHasPrefix(norm, protected) {
+					return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, protected)
+				}
 			}
 		}
 	}

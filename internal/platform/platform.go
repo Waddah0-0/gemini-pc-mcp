@@ -124,7 +124,7 @@ type WindowManageRequest struct {
 	Height        int
 }
 
-// UIElement represents an element from the OS accessibility tree (Windows UI Automation).
+// UIElement represents an element from the OS accessibility tree.
 type UIElement struct {
 	Name         string `json:"name,omitempty"`
 	ControlType  string `json:"control_type"`
@@ -138,7 +138,7 @@ type UIElement struct {
 	Enabled      bool   `json:"enabled"`
 }
 
-// UIInspectOptions configures Windows UI Automation tree inspection.
+// UIInspectOptions configures accessibility tree inspection.
 type UIInspectOptions struct {
 	WindowHandle    uint64
 	MaxElements     int
