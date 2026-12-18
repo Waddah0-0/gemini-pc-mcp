@@ -194,10 +194,19 @@ func (e *Engine) CheckPath(target string, write bool) error {
 			return fmt.Errorf("%w: %s is outside allowed_paths", ErrPathDenied, target)
 		}
 	}
-	if write && e.cfg.Profile == config.ProfileBalanced && runtime.GOOS == "windows" {
-		if winDir := os.Getenv("WINDIR"); winDir != "" {
-			if normWin, err := normalizePath(winDir); err == nil && pathHasPrefix(norm, normWin) {
-				return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, winDir)
+	if write && e.cfg.Profile == config.ProfileBalanced {
+		switch runtime.GOOS {
+		case "windows":
+			if winDir := os.Getenv("WINDIR"); winDir != "" {
+				if normWin, err := normalizePath(winDir); err == nil && pathHasPrefix(norm, normWin) {
+					return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, winDir)
+				}
+			}
+		case "linux":
+			for _, protected := range []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr"} {
+				if pathHasPrefix(norm, protected) {
+					return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, protected)
+				}
 			}
 		}
 	}
@@ -287,6 +296,32 @@ func normalizePath(p string) (string, error) {
 	abs, err := filepath.Abs(filepath.Clean(p))
 	if err != nil {
 		return "", err
+	}
+	current := abs
+	var missing []string
+	for {
+		resolved, resolveErr := filepath.EvalSymlinks(current)
+		if resolveErr == nil {
+			abs = resolved
+			for i := len(missing) - 1; i >= 0; i-- {
+				abs = filepath.Join(abs, missing[i])
+			}
+			break
+		}
+		if !errors.Is(resolveErr, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve path %q: %w", current, resolveErr)
+		}
+		if _, lstatErr := os.Lstat(current); lstatErr == nil {
+			return "", fmt.Errorf("resolve existing path %q: %w", current, resolveErr)
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect path %q: %w", current, lstatErr)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", fmt.Errorf("resolve path %q: %w", abs, resolveErr)
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
 	}
 	if runtime.GOOS == "windows" {
 		abs = strings.ToLower(abs)

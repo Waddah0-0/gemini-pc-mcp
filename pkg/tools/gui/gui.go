@@ -1,11 +1,15 @@
 package gui
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
+	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -62,7 +66,7 @@ func registerScreenInfo(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "screen_info",
 		Title:       "Get Screen & Monitor Info",
-		Description: "List all connected monitors with their physical pixel bounds, DPI scale factor, and primary flag.",
+		Description: "List connected monitors with their desktop-coordinate bounds, scale factor where available, and primary flag.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Get Screen & Monitor Info",
 			ReadOnlyHint:  true,
@@ -86,13 +90,15 @@ type screenCaptureInput struct {
 	RegionH      int    `json:"region_h,omitempty" jsonschema:"Optional crop region height in physical pixels"`
 	MaxWidth     int    `json:"max_width,omitempty" jsonschema:"Max image width in pixels (default 1280, max 3840)"`
 	Quality      int    `json:"quality,omitempty" jsonschema:"JPEG quality 1-95 (default 75)"`
+	OCR          bool   `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR and include recognized text in the response"`
+	SaveTemp     bool   `json:"save_temp,omitempty" jsonschema:"Save a temporary JPEG and include its path in the response (disabled by default)"`
 }
 
 func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "screen_capture",
 		Title:       "Capture Screen Screenshot",
-		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region, returning the image plus exact coordinate-mapping metadata for mouse_action.",
+		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region. Returns the image and coordinate-mapping metadata. Set ocr=true to run local Tesseract OCR, or save_temp=true to also save a temporary JPEG and return its path. Both options are off by default.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Capture Screen Screenshot",
 			ReadOnlyHint:  true,
@@ -116,21 +122,108 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 		if err != nil {
 			return nil, err
 		}
+		var imagePath string
+		if in.SaveTemp {
+			imagePath, err = saveScreenCaptureTempFile(deps, res.JPEG)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var ocrText string
+		var ocrErr error
+		if in.OCR {
+			ocrText, ocrErr = recognizeScreenText(ctx, res.JPEG)
+		}
 		state.set(res)
 
-		metaBytes, _ := json.Marshal(res)
-		return &mcp.CallToolResult{
-			Content: []mcp.Content{
-				&mcp.ImageContent{
-					Data:     res.JPEG,
-					MIMEType: res.MIMEType,
-				},
-				&mcp.TextContent{
-					Text: string(metaBytes),
-				},
-			},
-		}, nil
+		content, err := screenCaptureContent(res, imagePath, ocrText, ocrErr)
+		if err != nil {
+			return nil, err
+		}
+		return &mcp.CallToolResult{Content: content}, nil
 	})
+}
+
+func screenCaptureContent(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrErr error) ([]mcp.Content, error) {
+	metadata := struct {
+		*platform.ScreenCaptureResult
+		ScreenshotPath string `json:"screenshot_path,omitempty"`
+		OCRText        string `json:"ocr_text,omitempty"`
+		OCRError       string `json:"ocr_error,omitempty"`
+	}{
+		ScreenCaptureResult: res,
+		ScreenshotPath:      imagePath,
+		OCRText:             strings.TrimSpace(ocrText),
+	}
+	if ocrErr != nil {
+		metadata.OCRError = ocrErr.Error()
+	}
+	encodedMetadata, err := json.Marshal(metadata)
+	if err != nil {
+		return nil, fmt.Errorf("encode screen capture metadata: %w", err)
+	}
+	return []mcp.Content{
+		&mcp.ImageContent{
+			Data:     res.JPEG,
+			MIMEType: res.MIMEType,
+		},
+		&mcp.TextContent{Text: string(encodedMetadata)},
+	}, nil
+}
+
+func saveScreenCaptureTempFile(deps tools.Dependencies, jpeg []byte) (string, error) {
+	if len(jpeg) == 0 {
+		return "", errors.New("screen capture returned empty JPEG data")
+	}
+	if err := deps.Policy.CheckPath(os.TempDir(), true); err != nil {
+		return "", fmt.Errorf("save screenshot temporary file: %w", err)
+	}
+	file, err := os.CreateTemp("", "gemini-pc-screen-*.jpg")
+	if err != nil {
+		return "", fmt.Errorf("create screenshot temporary file: %w", err)
+	}
+	path := file.Name()
+	if _, err := file.Write(jpeg); err != nil {
+		closeErr := file.Close()
+		removeErr := os.Remove(path)
+		return "", errors.Join(fmt.Errorf("write screenshot temporary file: %w", err), closeErr, removeErr)
+	}
+	if err := file.Close(); err != nil {
+		removeErr := os.Remove(path)
+		return "", errors.Join(fmt.Errorf("close screenshot temporary file: %w", err), removeErr)
+	}
+	time.AfterFunc(30*time.Minute, func() {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("remove expired screenshot temporary file %q: %v", path, err)
+		}
+	})
+	return path, nil
+}
+
+func recognizeScreenText(ctx context.Context, jpeg []byte) (string, error) {
+	bin, err := exec.LookPath("tesseract")
+	if err != nil {
+		return "", fmt.Errorf("Tesseract OCR unavailable; install Tesseract and English language data: %w", err)
+	}
+	ocrCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ocrCtx, bin, "stdin", "stdout", "-l", "eng", "--psm", "11")
+	cmd.Stdin = bytes.NewReader(jpeg)
+	output, err := cmd.Output()
+	if err != nil {
+		if ctxErr := ocrCtx.Err(); ctxErr != nil {
+			return "", fmt.Errorf("Tesseract OCR interrupted: %w", ctxErr)
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			detail := strings.TrimSpace(string(exitErr.Stderr))
+			if detail != "" {
+				return "", fmt.Errorf("Tesseract OCR failed: %s", detail)
+			}
+		}
+		return "", fmt.Errorf("run Tesseract OCR: %w", err)
+	}
+	return strings.TrimSpace(string(output)), nil
 }
 
 type mouseActionInput struct {
@@ -141,7 +234,7 @@ type mouseActionInput struct {
 	EndY       int    `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
 	Button     string `json:"button,omitempty" jsonschema:"Mouse button for down/up/drag: left (default), right, or middle"`
 	Delta      int    `json:"delta,omitempty" jsonschema:"Wheel scroll notches (positive = scroll up, negative = scroll down, default -3)"`
-	CoordSpace string `json:"coord_space,omitempty" jsonschema:"Coordinate space: physical (default, matches ui_inspect) or screenshot (auto-mapped from last screen_capture)"`
+	CoordSpace string `json:"coord_space,omitempty" jsonschema:"Coordinate space: desktop (default) or screenshot (auto-mapped from last screen_capture)"`
 }
 
 type mouseActionOutput struct {
@@ -244,9 +337,9 @@ type batchStep struct {
 	EndX         int      `json:"end_x,omitempty" jsonschema:"End X coordinate (for drag)"`
 	EndY         int      `json:"end_y,omitempty" jsonschema:"End Y coordinate (for drag)"`
 	Delta        int      `json:"delta,omitempty" jsonschema:"Scroll wheel delta (for scroll)"`
-	CoordSpace   string   `json:"coord_space,omitempty" jsonschema:"physical (default) or screenshot"`
+	CoordSpace   string   `json:"coord_space,omitempty" jsonschema:"desktop coordinates (default) or screenshot coordinates"`
 	Name         string   `json:"name,omitempty" jsonschema:"Element name or automation_id to find (for ui_click and ui_wait)"`
-	ControlType  string   `json:"control_type,omitempty" jsonschema:"Optional UIA control type filter for ui_click/ui_wait (e.g. Button, Edit, MenuItem, TabItem)"`
+	ControlType  string   `json:"control_type,omitempty" jsonschema:"Optional control type filter for ui_click/ui_wait (e.g. Button, Edit, MenuItem, TabItem)"`
 	WindowHandle uint64   `json:"window_handle,omitempty" jsonschema:"Optional target window handle for ui_click/ui_wait"`
 	Text         string   `json:"text,omitempty" jsonschema:"Text to type (for type_text)"`
 	Key          string   `json:"key,omitempty" jsonschema:"Key name (for key_press)"`
@@ -261,13 +354,15 @@ type guiBatchInput struct {
 	WindowHandle uint64      `json:"window_handle,omitempty" jsonschema:"Optional window handle to capture when capture_after=true"`
 	DisplayIndex *int        `json:"display_index,omitempty" jsonschema:"Optional monitor index when capture_after=true (0=primary, -1=all monitors; omit to capture the active window's monitor)"`
 	MaxWidth     int         `json:"max_width,omitempty" jsonschema:"Optional screenshot width cap when capture_after=true (default 1280)"`
+	OCR          bool        `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR on the capture_after screenshot"`
+	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
 }
 
 func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "gui_batch",
 		Title:       "Execute Multi-Step GUI Batch",
-		Description: "Execute a sequence of mouse clicks, ui_click (live semantic lookup by element name), typing, key combos, and short sleeps in one fast tool call, optionally returning a screenshot (capture_after=true). Only batch fixed-coordinate clicks when layout won't shift; use ui_click or end the batch with capture_after=true whenever an action opens a new dialog, menu, or page.",
+		Description: "Execute a sequence of mouse clicks, ui_click (live semantic lookup by element name), typing, key combos, and short sleeps in one fast tool call. With capture_after=true, returns the batch summary, screenshot, and coordinate metadata. Set ocr=true or save_temp=true to enable those optional behaviors. Only batch fixed-coordinate clicks when layout won't shift; use ui_click or capture_after=true whenever an action opens a new dialog, menu, or page.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Execute Multi-Step GUI Batch",
 			ReadOnlyHint:    false,
@@ -421,25 +516,42 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				MaxWidth:     in.MaxWidth,
 				Quality:      75,
 			})
-			if err == nil {
-				state.set(res)
-				content = append(content, &mcp.ImageContent{
-					Data:     res.JPEG,
-					MIMEType: res.MIMEType,
-				})
+			if err != nil {
+				summary["capture_error"] = err.Error()
+			} else {
 				summary["capture"] = res
+				if in.SaveTemp {
+					imagePath, saveErr := saveScreenCaptureTempFile(deps, res.JPEG)
+					if saveErr != nil {
+						summary["save_temp_error"] = saveErr.Error()
+					} else {
+						summary["screenshot_path"] = imagePath
+					}
+				}
+				if in.OCR {
+					ocrText, ocrErr := recognizeScreenText(ctx, res.JPEG)
+					if ocrErr != nil {
+						summary["ocr_error"] = ocrErr.Error()
+					} else {
+						summary["ocr_text"] = ocrText
+					}
+				}
+				state.set(res)
+				content = append(content, &mcp.ImageContent{Data: res.JPEG, MIMEType: res.MIMEType})
 			}
 		}
-
-		b, _ := json.Marshal(summary)
-		content = append(content, &mcp.TextContent{Text: string(b)})
+		b, err := json.Marshal(summary)
+		if err != nil {
+			return nil, fmt.Errorf("encode GUI batch summary: %w", err)
+		}
+		content = append([]mcp.Content{&mcp.TextContent{Text: string(b)}}, content...)
 		return &mcp.CallToolResult{Content: content}, nil
 	})
 }
 
 type uiInspectInput struct {
 	WindowHandle    uint64 `json:"window_handle,omitempty" jsonschema:"Optional window handle to inspect (default: currently active foreground window)"`
-	InteractiveOnly *bool  `json:"interactive_only,omitempty" jsonschema:"Filter to interactive clickable/editable controls natively in UIA (default true; prevents layout containers from crowding out buttons on Chrome/Electron apps)"`
+	InteractiveOnly *bool  `json:"interactive_only,omitempty" jsonschema:"Filter to interactive clickable/editable controls exposed by the platform accessibility service (default true)"`
 	Query           string `json:"query,omitempty" jsonschema:"Optional case-insensitive substring filter on element name or automation_id"`
 	MaxElements     int    `json:"max_elements,omitempty" jsonschema:"Maximum elements to return (default 150, max 400)"`
 }
@@ -454,7 +566,7 @@ func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "ui_inspect",
 		Title:       "Inspect UI Accessibility Tree",
-		Description: "Fast Windows UI Automation inspection of the active or target window, returning interactive UI controls (buttons, inputs, menus, tabs, links) with their names, roles, and exact physical center_x/center_y coordinates. Use query to filter for specific labels.",
+		Description: "Inspect the active or target window's accessibility tree using Windows UI Automation or Linux/X11 AT-SPI, when available. Returns controls with names, roles, enabled state, and screen coordinates; use query to filter labels.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Inspect UI Accessibility Tree",
 			ReadOnlyHint:  true,
@@ -499,7 +611,7 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "ui_click",
 		Title:       "Click UI Element by Name",
-		Description: "Find a UI element live by its name or automation_id via Windows UI Automation, smoothly move the mouse to its current center, and click it. Resilient to layout shifts and unexpected popups.",
+		Description: "Find a UI element by name in Windows UI Automation or Linux/X11 AT-SPI, move the mouse to its center, and click it. Use screen_capture and mouse_action where accessibility support is unavailable.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Click UI Element by Name",
 			ReadOnlyHint:    false,

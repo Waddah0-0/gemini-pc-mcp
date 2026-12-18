@@ -49,6 +49,7 @@ policy:
 
 ui:
   # Show a glowing click-through screen border while Gemini is controlling your PC
+  # Supported on Windows and X11; Wayland uses a graceful no-op fallback
   overlay_enabled: true
   # When to show the overlay: "gui" (only during screen/mouse/keyboard/UI tools, default) or "all" (every tool call)
   overlay_mode: "gui"

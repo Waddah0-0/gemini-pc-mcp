@@ -573,7 +573,7 @@ type fsManageInput struct {
 	Path          string `json:"path" jsonschema:"Source or target path"`
 	DestPath      string `json:"dest_path,omitempty" jsonschema:"Destination path (required for copy and move)"`
 	Recursive     bool   `json:"recursive,omitempty" jsonschema:"Allow recursive directory delete or copy"`
-	UseRecycleBin *bool  `json:"use_recycle_bin,omitempty" jsonschema:"On Windows, move deleted files to the Recycle Bin instead of permanent deletion (default true)"`
+	UseRecycleBin *bool  `json:"use_recycle_bin,omitempty" jsonschema:"Move deleted files to the Recycle Bin or desktop Trash instead of permanently deleting them (default true where supported)"`
 }
 
 type fsManageOutput struct {
@@ -594,7 +594,7 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
-	}, func(_ context.Context, in fsManageInput) (fsManageOutput, error) {
+	}, func(ctx context.Context, in fsManageInput) (fsManageOutput, error) {
 		action := strings.ToLower(strings.TrimSpace(in.Action))
 		if in.Path == "" {
 			return fsManageOutput{}, errors.New("path is required")
@@ -659,15 +659,22 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 			if err := deps.Policy.CheckPath(absSrc, true); err != nil {
 				return fsManageOutput{}, err
 			}
-			useRecycle := runtime.GOOS == "windows"
+			useRecycle := runtime.GOOS == "windows" || runtime.GOOS == "linux"
 			if in.UseRecycleBin != nil {
 				useRecycle = *in.UseRecycleBin
 			}
-			if useRecycle && runtime.GOOS == "windows" {
-				if err := deps.Platform.RecyclePath(context.Background(), absSrc); err != nil {
+			if useRecycle {
+				if runtime.GOOS != "windows" && runtime.GOOS != "linux" {
+					return fsManageOutput{}, errors.New("Recycle Bin/Trash deletion is not supported on this platform")
+				}
+				if err := deps.Platform.RecyclePath(ctx, absSrc); err != nil {
 					return fsManageOutput{}, err
 				}
-				return fsManageOutput{Action: action, Path: absSrc, Status: "recycled"}, nil
+				status := "trashed"
+				if runtime.GOOS == "windows" {
+					status = "recycled"
+				}
+				return fsManageOutput{Action: action, Path: absSrc, Status: status}, nil
 			}
 			if in.Recursive {
 				if err := os.RemoveAll(absSrc); err != nil {
