@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -183,7 +184,7 @@ func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir s
 	openWithDesktop := strings.Contains(target, "://") ||
 		(statErr == nil && (stat.IsDir() || !stat.Mode().IsRegular() || stat.Mode().Perm()&0o111 == 0))
 	if openWithDesktop {
-		cmd = exec.Command("xdg-open", target)
+		cmd = exec.Command("xdg-open", "--", target)
 	} else {
 		parsedArgs, err := splitCommandArgs(args)
 		if err != nil {
@@ -200,9 +201,11 @@ func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir s
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("launch %q: %w", target, err)
 	}
-	if err := cmd.Process.Release(); err != nil {
-		return fmt.Errorf("release launched process %q: %w", target, err)
-	}
+	go func() {
+		if err := cmd.Wait(); err != nil {
+			log.Printf("launched application %q exited with an error: %v", target, err)
+		}
+	}()
 	return nil
 }
 
@@ -210,7 +213,7 @@ func (b *linuxBackend) Notify(ctx context.Context, title, message string) error 
 	if title == "" {
 		title = "PC Control (gemini-pc-mcp)"
 	}
-	return runDesktopCommand(ctx, "notify-send", title, message)
+	return runDesktopCommand(ctx, "notify-send", "--", title, message)
 }
 
 func (b *linuxBackend) MediaControl(ctx context.Context, action string, steps int) error {
@@ -272,7 +275,7 @@ func (b *linuxBackend) RecyclePath(ctx context.Context, path string) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create XDG data directory: %w", err)
 	}
-	trashDir, err := linuxTrashDirectory(absPath, dataDir)
+	trashDir, relativeRoot, err := linuxTrashDirectory(absPath, dataDir)
 	if err != nil {
 		return err
 	}
@@ -289,6 +292,10 @@ func (b *linuxBackend) RecyclePath(ctx context.Context, path string) error {
 			return fmt.Errorf("create trash directory: %w", err)
 		}
 	}
+	trashInfoPath, err := linuxTrashInfoPath(absPath, relativeRoot)
+	if err != nil {
+		return err
+	}
 
 	random := make([]byte, 6)
 	if _, err := rand.Read(random); err != nil {
@@ -300,8 +307,7 @@ func (b *linuxBackend) RecyclePath(ctx context.Context, path string) error {
 	if err != nil {
 		return fmt.Errorf("create trash metadata: %w", err)
 	}
-	escapedPath := (&url.URL{Path: absPath}).EscapedPath()
-	_, writeErr := fmt.Fprintf(infoFile, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", escapedPath, time.Now().Format("2006-01-02T15:04:05"))
+	_, writeErr := fmt.Fprintf(infoFile, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", trashInfoPath, time.Now().Format("2006-01-02T15:04:05"))
 	closeErr := infoFile.Close()
 	if writeErr != nil {
 		_ = os.Remove(infoPath)
@@ -322,48 +328,63 @@ func (b *linuxBackend) RecyclePath(ctx context.Context, path string) error {
 	return nil
 }
 
-func linuxTrashDirectory(sourcePath, dataDir string) (string, error) {
+func linuxTrashInfoPath(sourcePath, relativeRoot string) (string, error) {
+	trashPath := sourcePath
+	if relativeRoot != "" {
+		var err error
+		trashPath, err = filepath.Rel(relativeRoot, sourcePath)
+		if err != nil {
+			return "", fmt.Errorf("make trash path relative to volume root: %w", err)
+		}
+		if trashPath == "." || trashPath == ".." || strings.HasPrefix(trashPath, ".."+string(filepath.Separator)) {
+			return "", fmt.Errorf("trash path %q is outside volume root %q", sourcePath, relativeRoot)
+		}
+	}
+	return (&url.URL{Path: trashPath}).EscapedPath(), nil
+}
+
+func linuxTrashDirectory(sourcePath, dataDir string) (string, string, error) {
 	sourceParent, err := filepath.EvalSymlinks(filepath.Dir(sourcePath))
 	if err != nil {
-		return "", fmt.Errorf("resolve source parent: %w", err)
+		return "", "", fmt.Errorf("resolve source parent: %w", err)
 	}
 	sourceInfo, err := os.Stat(sourceParent)
 	if err != nil {
-		return "", fmt.Errorf("inspect source filesystem: %w", err)
+		return "", "", fmt.Errorf("inspect source filesystem: %w", err)
 	}
 	dataInfo, err := os.Stat(dataDir)
 	if err != nil {
-		return "", fmt.Errorf("inspect XDG data filesystem: %w", err)
+		return "", "", fmt.Errorf("inspect XDG data filesystem: %w", err)
 	}
 	sourceStat, sourceOK := sourceInfo.Sys().(*syscall.Stat_t)
 	dataStat, dataOK := dataInfo.Sys().(*syscall.Stat_t)
 	if !sourceOK || !dataOK {
-		return "", errors.New("could not identify filesystem for trash operation")
+		return "", "", errors.New("could not identify filesystem for trash operation")
 	}
 	if sourceStat.Dev == dataStat.Dev {
-		return filepath.Join(dataDir, "Trash"), nil
+		return filepath.Join(dataDir, "Trash"), "", nil
 	}
 
 	mountRoot, err := linuxMountRoot(sourceParent, uint64(sourceStat.Dev))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if sourcePath == mountRoot {
-		return "", errors.New("cannot move a mounted filesystem root to trash")
+		return "", "", errors.New("cannot move a mounted filesystem root to trash")
 	}
 	trashDir := filepath.Join(mountRoot, fmt.Sprintf(".Trash-%d", os.Getuid()))
 	if err := os.Mkdir(trashDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", fmt.Errorf("create volume trash at %s: %w", trashDir, err)
+		return "", "", fmt.Errorf("create volume trash at %s: %w", trashDir, err)
 	}
 	info, err := os.Lstat(trashDir)
 	if err != nil {
-		return "", fmt.Errorf("inspect volume trash: %w", err)
+		return "", "", fmt.Errorf("inspect volume trash: %w", err)
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
 	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || int(stat.Uid) != os.Getuid() {
-		return "", fmt.Errorf("volume trash %s is not a directory owned by the current user", trashDir)
+		return "", "", fmt.Errorf("volume trash %s is not a directory owned by the current user", trashDir)
 	}
-	return trashDir, nil
+	return trashDir, mountRoot, nil
 }
 
 func linuxMountRoot(path string, device uint64) (string, error) {

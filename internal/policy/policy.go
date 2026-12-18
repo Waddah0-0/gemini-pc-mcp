@@ -203,7 +203,7 @@ func (e *Engine) CheckPath(target string, write bool) error {
 				}
 			}
 		case "linux":
-			for _, protected := range []string{"/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr"} {
+			for _, protected := range []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr"} {
 				if pathHasPrefix(norm, protected) {
 					return fmt.Errorf("%w: writes to %s blocked in balanced profile", ErrPathDenied, protected)
 				}
@@ -296,6 +296,32 @@ func normalizePath(p string) (string, error) {
 	abs, err := filepath.Abs(filepath.Clean(p))
 	if err != nil {
 		return "", err
+	}
+	current := abs
+	var missing []string
+	for {
+		resolved, resolveErr := filepath.EvalSymlinks(current)
+		if resolveErr == nil {
+			abs = resolved
+			for i := len(missing) - 1; i >= 0; i-- {
+				abs = filepath.Join(abs, missing[i])
+			}
+			break
+		}
+		if !errors.Is(resolveErr, os.ErrNotExist) {
+			return "", fmt.Errorf("resolve path %q: %w", current, resolveErr)
+		}
+		if _, lstatErr := os.Lstat(current); lstatErr == nil {
+			return "", fmt.Errorf("resolve existing path %q: %w", current, resolveErr)
+		} else if !errors.Is(lstatErr, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect path %q: %w", current, lstatErr)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", fmt.Errorf("resolve path %q: %w", abs, resolveErr)
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
 	}
 	if runtime.GOOS == "windows" {
 		abs = strings.ToLower(abs)

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgb/xtest"
 )
 
@@ -56,7 +57,18 @@ func TestLinuxKeySym(t *testing.T) {
 	}{
 		{input: "A", want: 'A'},
 		{input: "ctrl", want: 0xffe3},
+		{input: "spacebar", want: 0x20},
+		{input: "bs", want: 0xff08},
+		{input: "apps", want: 0xff67},
+		{input: "add", want: 0xffab},
+		{input: "subtract", want: 0xffad},
+		{input: "multiply", want: 0xffaa},
+		{input: "divide", want: 0xffaf},
+		{input: "numpad0", want: 0xffb0},
+		{input: "numpad9", want: 0xffb9},
 		{input: "F12", want: 0xffc9},
+		{input: "F13", want: 0xffca},
+		{input: "F24", want: 0xffd5},
 	} {
 		got, err := linuxKeySym(tc.input)
 		if err != nil {
@@ -68,10 +80,73 @@ func TestLinuxKeySym(t *testing.T) {
 	}
 }
 
+func TestX11MappingRangesAvoidByteOverflow(t *testing.T) {
+	ranges, err := x11MappingRanges(0, 255)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(ranges, [][2]byte{{0, 255}, {255, 1}}) {
+		t.Fatalf("x11MappingRanges(0, 255) = %#v", ranges)
+	}
+}
+
+func TestX11KeyboardMappingUsesOnlyBaseAndShiftLevels(t *testing.T) {
+	mapping := x11KeyboardMapping{
+		minKeycode: 8,
+		perKeycode: 4,
+		keysyms: []xproto.Keysym{
+			0, 0, 'x', 'y',
+			0, 'A', 0, 0,
+		},
+	}
+	keycode, needsShift, err := mapping.keycode('A')
+	if err != nil || keycode != 9 || !needsShift {
+		t.Fatalf("level-1 lookup = (%d, %t, %v), want (9, true, nil)", keycode, needsShift, err)
+	}
+	if _, _, err := mapping.keycode('x'); err == nil {
+		t.Fatal("AltGr level-2 keysym should not be treated as Shift")
+	}
+}
+
 func TestColorFromX11Pixel(t *testing.T) {
 	got := colorFromX11Pixel(0x00336699, 0x00ff0000, 0x0000ff00, 0x000000ff)
 	if got.R != 0x33 || got.G != 0x66 || got.B != 0x99 || got.A != 0xff {
 		t.Fatalf("unexpected decoded color: %#v", got)
+	}
+}
+
+func TestPrimaryDisplayFirst(t *testing.T) {
+	displays := []DisplayInfo{
+		{Index: 0, Name: "secondary", Primary: false},
+		{Index: 1, Name: "primary", Primary: true},
+		{Index: 2, Name: "other", Primary: false},
+	}
+	got := primaryDisplayFirst(displays)
+	if got[0].Name != "primary" || !got[0].Primary {
+		t.Fatalf("primary display was not sorted first: %#v", got)
+	}
+	for i := range got {
+		if got[i].Index != i {
+			t.Errorf("display %q has index %d, want %d", got[i].Name, got[i].Index, i)
+		}
+	}
+}
+
+func TestClipWindowCaptureToRootBounds(t *testing.T) {
+	captureX, captureY, originX, originY, width, height, ok := clipWindowCapture(90, 90, 11, 11, 100, 100)
+	if !ok || captureX != 0 || captureY != 0 || originX != 90 || originY != 90 || width != 10 || height != 10 {
+		t.Fatalf("right/bottom clipped window = (%d,%d,%d,%d,%d,%d,%t)",
+			captureX, captureY, originX, originY, width, height, ok)
+	}
+
+	captureX, captureY, originX, originY, width, height, ok = clipWindowCapture(-5, -4, 10, 10, 100, 100)
+	if !ok || captureX != 5 || captureY != 4 || originX != 0 || originY != 0 || width != 5 || height != 6 {
+		t.Fatalf("left/top clipped window = (%d,%d,%d,%d,%d,%d,%t)",
+			captureX, captureY, originX, originY, width, height, ok)
+	}
+
+	if _, _, _, _, _, _, ok := clipWindowCapture(101, 0, 10, 10, 100, 100); ok {
+		t.Fatal("window completely outside root should not be captured")
 	}
 }
 
@@ -97,6 +172,33 @@ func TestRecyclePathMovesFileToTrash(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Fatalf("trash contains %d files, want one", len(entries))
+	}
+}
+
+func TestLinuxTrashInfoPathUsesVolumeRelativePath(t *testing.T) {
+	tests := []struct {
+		name         string
+		source       string
+		relativeRoot string
+		want         string
+	}{
+		{name: "home trash remains absolute", source: "/home/user/My File.txt", want: "/home/user/My%20File.txt"},
+		{name: "volume trash is relative", source: "/mnt/data/My File.txt", relativeRoot: "/mnt/data", want: "My%20File.txt"},
+		{name: "nested volume path is relative", source: "/mnt/data/folder/My File.txt", relativeRoot: "/mnt/data", want: "folder/My%20File.txt"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := linuxTrashInfoPath(test.source, test.relativeRoot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != test.want {
+				t.Fatalf("linuxTrashInfoPath() = %q, want %q", got, test.want)
+			}
+		})
+	}
+	if _, err := linuxTrashInfoPath("/mnt/elsewhere/file", "/mnt/data"); err == nil {
+		t.Fatal("expected source outside volume root to be rejected")
 	}
 }
 

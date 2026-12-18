@@ -55,7 +55,7 @@ func (b *linuxBackend) MouseAction(ctx context.Context, req MouseActionRequest) 
 			if err := fakeX11Input(conn, xproto.ButtonRelease, button, screen.Root, 0, 0); err != nil {
 				return err
 			}
-			if clicks > 1 {
+			if i < clicks-1 {
 				time.Sleep(45 * time.Millisecond)
 			}
 		}
@@ -191,14 +191,17 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 		if req.Text == "" {
 			return nil
 		}
-		if err := b.ClipboardSet(ctx, req.Text); err != nil {
-			return fmt.Errorf("type text using the X11 clipboard: %w", err)
+		if isASCIIText(req.Text) {
+			return b.typeASCIIText(ctx, req.Text)
 		}
-		req.Action = "key_combo"
-		req.Keys = []string{"ctrl", "v"}
-		action = "key_combo"
+		return b.typeUnicodeText(ctx, req.Text)
 	}
 
+	return b.sendKeyboardAction(ctx, req)
+}
+
+func (b *linuxBackend) sendKeyboardAction(ctx context.Context, req KeyboardActionRequest) error {
+	action := strings.ToLower(strings.TrimSpace(req.Action))
 	conn, screen, err := openX11()
 	if err != nil {
 		return err
@@ -207,6 +210,10 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 	if err := xtest.Init(conn); err != nil {
 		return fmt.Errorf("initialize X11 XTEST extension: %w", err)
 	}
+	mapping, err := readX11KeyboardMapping(conn)
+	if err != nil {
+		return err
+	}
 
 	switch action {
 	case "key_press", "key_down", "key_up":
@@ -214,7 +221,7 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 		if err != nil {
 			return err
 		}
-		key, needsShift, err := x11Keycode(conn, keysym)
+		key, needsShift, err := mapping.keycode(keysym)
 		if err != nil {
 			return err
 		}
@@ -223,7 +230,7 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 			eventType = xproto.KeyRelease
 		}
 		if needsShift {
-			shift, _, err := x11Keycode(conn, 0xffe1)
+			shift, _, err := mapping.keycode(0xffe1)
 			if err != nil {
 				return err
 			}
@@ -239,6 +246,9 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 				}
 			}
 			if err := fakeX11Input(conn, eventType, key, screen.Root, 0, 0); err != nil {
+				if action == "key_down" {
+					_ = fakeX11Input(conn, xproto.KeyRelease, shift, screen.Root, 0, 0)
+				}
 				return err
 			}
 			if action == "key_press" {
@@ -261,37 +271,44 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 			return errors.New("keys list is required for key_combo")
 		}
 		type keyStroke struct {
-			keycode    byte
-			needsShift bool
+			keycode byte
 		}
 		keys := make([]keyStroke, 0, len(req.Keys))
+		explicitShift := false
+		needsShift := false
 		for _, name := range req.Keys {
 			keysym, err := linuxKeySym(name)
 			if err != nil {
 				return err
 			}
-			keycode, needsShift, err := x11Keycode(conn, keysym)
+			if keysym == 0xffe1 || keysym == 0xffe2 {
+				explicitShift = true
+			}
+			keycode, keyNeedsShift, err := mapping.keycode(keysym)
 			if err != nil {
 				return err
 			}
-			keys = append(keys, keyStroke{keycode: keycode, needsShift: needsShift})
+			needsShift = needsShift || keyNeedsShift
+			keys = append(keys, keyStroke{keycode: keycode})
 		}
-		shift, _, err := x11Keycode(conn, 0xffe1)
-		if err != nil {
-			return err
+		pressShift := needsShift && !explicitShift
+		var shift byte
+		if pressShift {
+			shift, _, err = mapping.keycode(0xffe1)
+			if err != nil {
+				return err
+			}
 		}
 		pressed := make([]byte, 0, len(keys)*2)
-		for _, key := range keys {
-			if key.needsShift {
-				if err := fakeX11Input(conn, xproto.KeyPress, shift, screen.Root, 0, 0); err != nil {
-					releaseX11Keys(conn, screen.Root, pressed)
-					return err
-				}
-				pressed = append(pressed, shift)
-			}
-			if err := fakeX11Input(conn, xproto.KeyPress, key.keycode, screen.Root, 0, 0); err != nil {
-				releaseX11Keys(conn, screen.Root, pressed)
+		if pressShift {
+			if err := fakeX11Input(conn, xproto.KeyPress, shift, screen.Root, 0, 0); err != nil {
 				return err
+			}
+			pressed = append(pressed, shift)
+		}
+		for _, key := range keys {
+			if err := fakeX11Input(conn, xproto.KeyPress, key.keycode, screen.Root, 0, 0); err != nil {
+				return errors.Join(err, releaseX11Keys(conn, screen.Root, pressed))
 			}
 			pressed = append(pressed, key.keycode)
 		}
@@ -299,6 +316,121 @@ func (b *linuxBackend) KeyboardAction(ctx context.Context, req KeyboardActionReq
 	default:
 		return fmt.Errorf("unsupported keyboard action %q", req.Action)
 	}
+}
+
+func isASCIIText(text string) bool {
+	for i := 0; i < len(text); i++ {
+		if text[i] > 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func (b *linuxBackend) typeASCIIText(ctx context.Context, text string) error {
+	conn, screen, err := openX11()
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := xtest.Init(conn); err != nil {
+		return fmt.Errorf("initialize X11 XTEST extension: %w", err)
+	}
+	mapping, err := readX11KeyboardMapping(conn)
+	if err != nil {
+		return err
+	}
+	var shift byte
+	shiftLoaded := false
+	for _, char := range text {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		keysym, err := asciiKeySym(char)
+		if err != nil {
+			return err
+		}
+		keycode, needsShift, err := mapping.keycode(keysym)
+		if err != nil {
+			return err
+		}
+		if needsShift && !shiftLoaded {
+			shift, _, err = mapping.keycode(0xffe1)
+			if err != nil {
+				return err
+			}
+			shiftLoaded = true
+		}
+		if err := sendX11KeyStroke(conn, screen.Root, keycode, shift, needsShift); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func asciiKeySym(char rune) (xproto.Keysym, error) {
+	switch char {
+	case '\n', '\r':
+		return 0xff0d, nil
+	case '\t':
+		return 0xff09, nil
+	case '\b':
+		return 0xff08, nil
+	case 0x1b:
+		return 0xff1b, nil
+	default:
+		if char >= 0x20 && char <= 0x7e {
+			return xproto.Keysym(char), nil
+		}
+		return 0, fmt.Errorf("ASCII control character %#x cannot be typed via XTEST", char)
+	}
+}
+
+func sendX11KeyStroke(conn *xgb.Conn, root xproto.Window, keycode, shift byte, needsShift bool) error {
+	pressed := make([]byte, 0, 2)
+	if needsShift {
+		if err := fakeX11Input(conn, xproto.KeyPress, shift, root, 0, 0); err != nil {
+			return err
+		}
+		pressed = append(pressed, shift)
+	}
+	if err := fakeX11Input(conn, xproto.KeyPress, keycode, root, 0, 0); err != nil {
+		return errors.Join(err, releaseX11Keys(conn, root, pressed))
+	}
+	pressed = append(pressed, keycode)
+	return releaseX11Keys(conn, root, pressed)
+}
+
+func (b *linuxBackend) typeUnicodeText(ctx context.Context, text string) error {
+	previousText, err := b.ClipboardGet(ctx)
+	if err != nil {
+		return fmt.Errorf("save current text clipboard before typing: %w", err)
+	}
+	if err := b.ClipboardSet(ctx, text); err != nil {
+		restoreErr := b.restoreClipboardText(ctx, previousText)
+		return errors.Join(fmt.Errorf("set clipboard text for Unicode typing: %w", err), restoreErr)
+	}
+	pasteErr := b.sendKeyboardAction(ctx, KeyboardActionRequest{Action: "key_combo", Keys: []string{"ctrl", "v"}})
+	if pasteErr == nil {
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			pasteErr = ctx.Err()
+		}
+	}
+	restoreErr := b.restoreClipboardText(ctx, previousText)
+	return errors.Join(pasteErr, restoreErr)
+}
+
+func (b *linuxBackend) restoreClipboardText(ctx context.Context, text string) error {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := b.ClipboardSet(restoreCtx, text); err != nil {
+		return fmt.Errorf("restore previous text clipboard: %w", err)
+	}
+	return nil
 }
 
 func releaseX11Keys(conn *xgb.Conn, root xproto.Window, keys []byte) error {
@@ -311,25 +443,71 @@ func releaseX11Keys(conn *xgb.Conn, root xproto.Window, keys []byte) error {
 }
 
 func x11Keycode(conn *xgb.Conn, keysym xproto.Keysym) (byte, bool, error) {
-	setup := xproto.Setup(conn)
-	count := byte(setup.MaxKeycode - setup.MinKeycode + 1)
-	mapping, err := xproto.GetKeyboardMapping(conn, setup.MinKeycode, count).Reply()
+	mapping, err := readX11KeyboardMapping(conn)
 	if err != nil {
-		return 0, false, fmt.Errorf("read X11 keyboard map: %w", err)
+		return 0, false, err
 	}
-	perKeycode := int(mapping.KeysymsPerKeycode)
-	if perKeycode == 0 {
+	return mapping.keycode(keysym)
+}
+
+type x11KeyboardMapping struct {
+	minKeycode int
+	perKeycode int
+	keysyms    []xproto.Keysym
+}
+
+func readX11KeyboardMapping(conn *xgb.Conn) (x11KeyboardMapping, error) {
+	setup := xproto.Setup(conn)
+	ranges, err := x11MappingRanges(byte(setup.MinKeycode), byte(setup.MaxKeycode))
+	if err != nil {
+		return x11KeyboardMapping{}, err
+	}
+	result := x11KeyboardMapping{minKeycode: int(setup.MinKeycode)}
+	for _, keyRange := range ranges {
+		reply, err := xproto.GetKeyboardMapping(conn, xproto.Keycode(keyRange[0]), keyRange[1]).Reply()
+		if err != nil {
+			return x11KeyboardMapping{}, fmt.Errorf("read X11 keyboard map: %w", err)
+		}
+		perKeycode := int(reply.KeysymsPerKeycode)
+		if perKeycode == 0 {
+			return x11KeyboardMapping{}, errors.New("X11 server returned an empty keyboard map")
+		}
+		if result.perKeycode != 0 && result.perKeycode != perKeycode {
+			return x11KeyboardMapping{}, errors.New("X11 keyboard map changed while reading it")
+		}
+		result.perKeycode = perKeycode
+		result.keysyms = append(result.keysyms, reply.Keysyms...)
+	}
+	return result, nil
+}
+
+func x11MappingRanges(minKeycode, maxKeycode byte) ([][2]byte, error) {
+	if maxKeycode < minKeycode {
+		return nil, errors.New("X11 server returned an invalid keyboard keycode range")
+	}
+	var ranges [][2]byte
+	for first, last := int(minKeycode), int(maxKeycode); first <= last; {
+		count := min(255, last-first+1)
+		ranges = append(ranges, [2]byte{byte(first), byte(count)})
+		first += count
+	}
+	return ranges, nil
+}
+
+func (m x11KeyboardMapping) keycode(keysym xproto.Keysym) (byte, bool, error) {
+	if m.perKeycode <= 0 {
 		return 0, false, errors.New("X11 server returned an empty keyboard map")
 	}
-	for offset := 0; offset < int(count); offset++ {
-		for level := 0; level < perKeycode; level++ {
-			index := offset*perKeycode + level
-			if index < len(mapping.Keysyms) && mapping.Keysyms[index] == keysym {
-				return byte(int(setup.MinKeycode) + offset), level%2 == 1, nil
-			}
+	for offset := 0; offset*m.perKeycode < len(m.keysyms); offset++ {
+		base := offset * m.perKeycode
+		if m.keysyms[base] == keysym {
+			return byte(m.minKeycode + offset), false, nil
+		}
+		if m.perKeycode > 1 && base+1 < len(m.keysyms) && m.keysyms[base+1] == keysym {
+			return byte(m.minKeycode + offset), true, nil
 		}
 	}
-	return 0, false, fmt.Errorf("keysym %#x is not present in the X11 keyboard map", keysym)
+	return 0, false, fmt.Errorf("keysym %#x is not present on X11 keyboard levels 0 or 1", keysym)
 }
 
 func linuxKeySym(raw string) (xproto.Keysym, error) {
@@ -348,11 +526,13 @@ func linuxKeySym(raw string) (xproto.Keysym, error) {
 		"win": 0xffeb, "lwin": 0xffeb, "meta": 0xffeb, "super": 0xffeb,
 		"cmd": 0xffeb, "command": 0xffeb, "rwin": 0xffec,
 		"enter": 0xff0d, "return": 0xff0d, "tab": 0xff09,
-		"esc": 0xff1b, "escape": 0xff1b, "space": 0x20,
-		"backspace": 0xff08, "bksp": 0xff08, "delete": 0xffff, "del": 0xffff,
+		"esc": 0xff1b, "escape": 0xff1b, "space": 0x20, "spacebar": 0x20,
+		"backspace": 0xff08, "bksp": 0xff08, "bs": 0xff08, "delete": 0xffff, "del": 0xffff,
 		"insert": 0xff63, "ins": 0xff63, "home": 0xff50, "end": 0xff57,
 		"pageup": 0xff55, "pgup": 0xff55, "pagedown": 0xff56, "pgdn": 0xff56,
 		"up": 0xff52, "down": 0xff54, "left": 0xff51, "right": 0xff53,
+		"apps": 0xff67,
+		"add":  0xffab, "subtract": 0xffad, "multiply": 0xffaa, "divide": 0xffaf,
 		"capslock": 0xffe5, "printscreen": 0xff61, "prtsc": 0xff61,
 		"volume_mute": 0x1008ff12, "mute": 0x1008ff12,
 		"volume_down": 0x1008ff11, "volume_up": 0x1008ff13,
@@ -364,36 +544,13 @@ func linuxKeySym(raw string) (xproto.Keysym, error) {
 	if symbol, ok := symbols[key]; ok {
 		return symbol, nil
 	}
+	if strings.HasPrefix(key, "numpad") && len(key) == len("numpad")+1 && key[len("numpad")] >= '0' && key[len("numpad")] <= '9' {
+		return xproto.Keysym(uint32(0xffb0) + uint32(key[len("numpad")]-'0')), nil
+	}
 	if len(key) >= 2 && key[0] == 'f' {
 		number, err := strconv.Atoi(key[1:])
-		if err == nil && number >= 1 && number <= 12 {
+		if err == nil && number >= 1 && number <= 24 {
 			return xproto.Keysym(0xffbd + number), nil
-		}
-	}
-	if len(key) == 1 {
-		switch key {
-		case "-":
-			return 0x2d, nil
-		case "=":
-			return 0x3d, nil
-		case "[":
-			return 0x5b, nil
-		case "]":
-			return 0x5d, nil
-		case "\\":
-			return 0x5c, nil
-		case ";":
-			return 0x3b, nil
-		case "'":
-			return 0x27, nil
-		case ",":
-			return 0x2c, nil
-		case ".":
-			return 0x2e, nil
-		case "/":
-			return 0x2f, nil
-		case "`":
-			return 0x60, nil
 		}
 	}
 	return 0, fmt.Errorf("unknown key %q", raw)

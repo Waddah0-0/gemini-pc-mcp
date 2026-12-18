@@ -141,9 +141,9 @@ func TestATSPIRoleMapping(t *testing.T) {
 }
 
 func TestATSPIVisibilityStateValues(t *testing.T) {
-	if atspiStateSensitive != 24 || atspiStateShowing != 25 || atspiStateVisible != 30 {
-		t.Fatalf("AT-SPI state values are incorrect: sensitive=%d showing=%d visible=%d",
-			atspiStateSensitive, atspiStateShowing, atspiStateVisible)
+	if atspiStateCollapsed != 5 || atspiStateSensitive != 24 || atspiStateShowing != 25 || atspiStateVisible != 30 {
+		t.Fatalf("AT-SPI state values are incorrect: collapsed=%d sensitive=%d showing=%d visible=%d",
+			atspiStateCollapsed, atspiStateSensitive, atspiStateShowing, atspiStateVisible)
 	}
 	if !atspiVisible([]uint32{(1 << 25) | (1 << 30)}) {
 		t.Fatal("SHOWING and VISIBLE states should include an element")
@@ -153,6 +153,41 @@ func TestATSPIVisibilityStateValues(t *testing.T) {
 	}
 	if !atspiHasState([]uint32{0, 1 << (33 - 32)}, 33) || atspiHasState([]uint32{1}, 33) {
 		t.Fatal("AT-SPI state values spanning multiple 32-bit words were decoded incorrectly")
+	}
+}
+
+func TestATSPICollapsedAndInvisibleNodesAreNotTraversed(t *testing.T) {
+	if !atspiTraversable([]uint32{1 << atspiStateVisible}) {
+		t.Fatal("visible node should be traversable")
+	}
+	if atspiTraversable([]uint32{1 << atspiStateCollapsed}) {
+		t.Fatal("collapsed node should not be traversable")
+	}
+	if atspiTraversable([]uint32{1 << atspiStateSensitive}) {
+		t.Fatal("invisible node should not be traversable")
+	}
+
+	_, include, err := atspiElementWithStates(t.Context(), nil, atspiObjectRef{
+		BusName: "org.example.App",
+		Path:    dbus.ObjectPath("/org/example/element"),
+	}, false, "", []uint32{1<<atspiStateCollapsed | 1<<atspiStateVisible})
+	if err != nil || include {
+		t.Fatalf("collapsed node should be skipped without D-Bus calls: include=%t err=%v", include, err)
+	}
+}
+
+func TestAppendATSPINodesKeepsPartialTreeWithinLimit(t *testing.T) {
+	nodes := make([]atspiTreeNode, atspiMaxVisitedNodes-1)
+	children := []atspiObjectRef{
+		{BusName: "org.example.App", Path: dbus.ObjectPath("/first")},
+		{BusName: "org.example.App", Path: dbus.ObjectPath("/second")},
+	}
+	got := appendATSPINodes(nodes, children, 2)
+	if len(got) != atspiMaxVisitedNodes {
+		t.Fatalf("node count = %d, want capped count %d", len(got), atspiMaxVisitedNodes)
+	}
+	if got[len(got)-1].ref.Path != children[0].Path {
+		t.Fatalf("truncated tree retained %q, want first child %q", got[len(got)-1].ref.Path, children[0].Path)
 	}
 }
 

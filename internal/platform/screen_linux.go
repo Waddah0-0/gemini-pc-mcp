@@ -12,6 +12,7 @@ import (
 	"image/jpeg"
 	"math"
 	"math/bits"
+	"sort"
 
 	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/randr"
@@ -65,7 +66,17 @@ func x11Displays(conn *xgb.Conn, screen *xproto.ScreenInfo) ([]DisplayInfo, erro
 			ScaleFactor: 1,
 		})
 	}
-	return displays, nil
+	return primaryDisplayFirst(displays), nil
+}
+
+func primaryDisplayFirst(displays []DisplayInfo) []DisplayInfo {
+	sort.SliceStable(displays, func(i, j int) bool {
+		return displays[i].Primary && !displays[j].Primary
+	})
+	for i := range displays {
+		displays[i].Index = i
+	}
+	return displays
 }
 
 func (b *linuxBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOptions) (*ScreenCaptureResult, error) {
@@ -95,11 +106,18 @@ func (b *linuxBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOpti
 		if err != nil {
 			return nil, fmt.Errorf("translate window coordinates: %w", err)
 		}
-		srcX, srcY = int(origin.DstX), int(origin.DstY)
-		captureX, captureY = 0, 0
-		srcW, srcH = int(geometry.Width), int(geometry.Height)
-		if srcW == 0 || srcH == 0 {
+		windowX, windowY := int(origin.DstX), int(origin.DstY)
+		windowW, windowH := int(geometry.Width), int(geometry.Height)
+		if windowW == 0 || windowH == 0 {
 			return nil, errors.New("window has zero dimensions (it may be minimized)")
+		}
+		var ok bool
+		captureX, captureY, srcX, srcY, srcW, srcH, ok = clipWindowCapture(
+			windowX, windowY, windowW, windowH,
+			int(screen.WidthInPixels), int(screen.HeightInPixels),
+		)
+		if !ok {
+			return nil, errors.New("window has no visible area inside the X11 root window")
 		}
 	case opts.RegionW > 0 && opts.RegionH > 0:
 		srcX, srcY, srcW, srcH = opts.RegionX, opts.RegionY, opts.RegionW, opts.RegionH
@@ -180,6 +198,17 @@ func (b *linuxBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOpti
 		ScaleX:       math.Round(float64(srcW)/float64(imageWidth)*10000) / 10000,
 		ScaleY:       math.Round(float64(srcH)/float64(imageHeight)*10000) / 10000,
 	}, nil
+}
+
+func clipWindowCapture(windowX, windowY, windowW, windowH, rootW, rootH int) (captureX, captureY, originX, originY, width, height int, ok bool) {
+	left := max(windowX, 0)
+	top := max(windowY, 0)
+	right := min(windowX+windowW, rootW)
+	bottom := min(windowY+windowH, rootH)
+	if right <= left || bottom <= top {
+		return 0, 0, 0, 0, 0, 0, false
+	}
+	return left - windowX, top - windowY, left, top, right - left, bottom - top, true
 }
 
 func decodeX11Image(conn *xgb.Conn, screen *xproto.ScreenInfo, visualID xproto.Visualid, depth byte, data []byte, width, height int) (*image.RGBA, error) {

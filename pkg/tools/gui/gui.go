@@ -90,13 +90,15 @@ type screenCaptureInput struct {
 	RegionH      int    `json:"region_h,omitempty" jsonschema:"Optional crop region height in physical pixels"`
 	MaxWidth     int    `json:"max_width,omitempty" jsonschema:"Max image width in pixels (default 1280, max 3840)"`
 	Quality      int    `json:"quality,omitempty" jsonschema:"JPEG quality 1-95 (default 75)"`
+	OCR          bool   `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR and include recognized text in the response"`
+	SaveTemp     bool   `json:"save_temp,omitempty" jsonschema:"Save a temporary JPEG and include its path in the response (disabled by default)"`
 }
 
 func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "screen_capture",
 		Title:       "Capture Screen Screenshot",
-		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region. Returns local Tesseract OCR text, an image/jpeg content block, and a temporary file path in text; use fs_read with the path if your client cannot forward image blocks. Tesseract and English language data must be installed for OCR. The file is removed after 30 minutes.",
+		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region. Returns the image and coordinate-mapping metadata. Set ocr=true to run local Tesseract OCR, or save_temp=true to also save a temporary JPEG and return its path. Both options are off by default.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:         "Capture Screen Screenshot",
 			ReadOnlyHint:  true,
@@ -120,42 +122,61 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 		if err != nil {
 			return nil, err
 		}
-		imagePath, err := saveScreenCaptureTempFile(res.JPEG)
+		var imagePath string
+		if in.SaveTemp {
+			imagePath, err = saveScreenCaptureTempFile(deps, res.JPEG)
+			if err != nil {
+				return nil, err
+			}
+		}
+		var ocrText string
+		var ocrErr error
+		if in.OCR {
+			ocrText, ocrErr = recognizeScreenText(ctx, res.JPEG)
+		}
+		state.set(res)
+
+		content, err := screenCaptureContent(res, imagePath, ocrText, ocrErr)
 		if err != nil {
 			return nil, err
 		}
-		ocrText, ocrErr := recognizeScreenText(ctx, res.JPEG)
-		state.set(res)
-
-		return &mcp.CallToolResult{Content: screenCaptureContent(res, imagePath, ocrText, ocrErr)}, nil
+		return &mcp.CallToolResult{Content: content}, nil
 	})
 }
 
-func screenCaptureContent(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrErr error) []mcp.Content {
-	text := fmt.Sprintf(
-		"Screenshot saved to temporary file: %s. Use fs_read with this path to access the JPEG.\n",
-		imagePath,
-	)
-	switch {
-	case ocrErr != nil:
-		text += fmt.Sprintf("OCR error: %v", ocrErr)
-	case strings.TrimSpace(ocrText) == "":
-		text += "OCR text: (no text detected)"
-	default:
-		text += "OCR text:\n" + strings.TrimSpace(ocrText)
+func screenCaptureContent(res *platform.ScreenCaptureResult, imagePath, ocrText string, ocrErr error) ([]mcp.Content, error) {
+	metadata := struct {
+		*platform.ScreenCaptureResult
+		ScreenshotPath string `json:"screenshot_path,omitempty"`
+		OCRText        string `json:"ocr_text,omitempty"`
+		OCRError       string `json:"ocr_error,omitempty"`
+	}{
+		ScreenCaptureResult: res,
+		ScreenshotPath:      imagePath,
+		OCRText:             strings.TrimSpace(ocrText),
+	}
+	if ocrErr != nil {
+		metadata.OCRError = ocrErr.Error()
+	}
+	encodedMetadata, err := json.Marshal(metadata)
+	if err != nil {
+		return nil, fmt.Errorf("encode screen capture metadata: %w", err)
 	}
 	return []mcp.Content{
-		&mcp.TextContent{Text: text},
 		&mcp.ImageContent{
 			Data:     res.JPEG,
 			MIMEType: res.MIMEType,
 		},
-	}
+		&mcp.TextContent{Text: string(encodedMetadata)},
+	}, nil
 }
 
-func saveScreenCaptureTempFile(jpeg []byte) (string, error) {
+func saveScreenCaptureTempFile(deps tools.Dependencies, jpeg []byte) (string, error) {
 	if len(jpeg) == 0 {
 		return "", errors.New("screen capture returned empty JPEG data")
+	}
+	if err := deps.Policy.CheckPath(os.TempDir(), true); err != nil {
+		return "", fmt.Errorf("save screenshot temporary file: %w", err)
 	}
 	file, err := os.CreateTemp("", "gemini-pc-screen-*.jpg")
 	if err != nil {
@@ -331,13 +352,15 @@ type guiBatchInput struct {
 	StepDelayMs  int         `json:"step_delay_ms,omitempty" jsonschema:"Optional pause in milliseconds between steps (default 80, max 2000)"`
 	CaptureAfter bool        `json:"capture_after,omitempty" jsonschema:"If true, capture and return a screenshot after the batch finishes"`
 	MaxWidth     int         `json:"max_width,omitempty" jsonschema:"Optional screenshot width cap when capture_after=true (default 1280)"`
+	OCR          bool        `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR on the capture_after screenshot"`
+	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
 }
 
 func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "gui_batch",
 		Title:       "Execute Multi-Step GUI Batch",
-		Description: "Execute a sequence of mouse clicks, ui_click (live semantic lookup by element name), typing, key combos, and short sleeps in one fast tool call. With capture_after=true, returns the batch summary, local Tesseract OCR text, image/jpeg content block, and a temporary file path in text; use fs_read with the path if your client cannot forward image blocks. Tesseract and English language data must be installed for OCR. Only batch fixed-coordinate clicks when layout won't shift; use ui_click or capture_after=true whenever an action opens a new dialog, menu, or page.",
+		Description: "Execute a sequence of mouse clicks, ui_click (live semantic lookup by element name), typing, key combos, and short sleeps in one fast tool call. With capture_after=true, returns the batch summary, screenshot, and coordinate metadata. Set ocr=true or save_temp=true to enable those optional behaviors. Only batch fixed-coordinate clicks when layout won't shift; use ui_click or capture_after=true whenever an action opens a new dialog, menu, or page.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Execute Multi-Step GUI Batch",
 			ReadOnlyHint:    false,
@@ -479,12 +502,6 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 		}
 		var content []mcp.Content
 
-		b, err := json.Marshal(summary)
-		if err != nil {
-			return nil, fmt.Errorf("encode GUI batch summary: %w", err)
-		}
-		content = append(content, &mcp.TextContent{Text: string(b)})
-
 		if in.CaptureAfter {
 			time.Sleep(120 * time.Millisecond)
 			res, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
@@ -493,16 +510,34 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				Quality:      75,
 			})
 			if err != nil {
-				return nil, fmt.Errorf("capture screenshot after GUI batch: %w", err)
+				summary["capture_error"] = err.Error()
+			} else {
+				summary["capture"] = res
+				if in.SaveTemp {
+					imagePath, saveErr := saveScreenCaptureTempFile(deps, res.JPEG)
+					if saveErr != nil {
+						summary["save_temp_error"] = saveErr.Error()
+					} else {
+						summary["screenshot_path"] = imagePath
+					}
+				}
+				if in.OCR {
+					ocrText, ocrErr := recognizeScreenText(ctx, res.JPEG)
+					if ocrErr != nil {
+						summary["ocr_error"] = ocrErr.Error()
+					} else {
+						summary["ocr_text"] = ocrText
+					}
+				}
+				state.set(res)
+				content = append(content, &mcp.ImageContent{Data: res.JPEG, MIMEType: res.MIMEType})
 			}
-			imagePath, err := saveScreenCaptureTempFile(res.JPEG)
-			if err != nil {
-				return nil, err
-			}
-			ocrText, ocrErr := recognizeScreenText(ctx, res.JPEG)
-			state.set(res)
-			content = append(content, screenCaptureContent(res, imagePath, ocrText, ocrErr)...)
 		}
+		b, err := json.Marshal(summary)
+		if err != nil {
+			return nil, fmt.Errorf("encode GUI batch summary: %w", err)
+		}
+		content = append([]mcp.Content{&mcp.TextContent{Text: string(b)}}, content...)
 		return &mcp.CallToolResult{Content: content}, nil
 	})
 }

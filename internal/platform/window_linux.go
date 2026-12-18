@@ -110,14 +110,16 @@ func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	switch action {
 	case "focus":
-		err = sendWindowMessage(conn, screen.Root, window, atoms.netActiveWindow, []uint32{1, 0, 0, 0, 0})
+		err = sendWindowMessage(conn, screen.Root, window, atoms.netActiveWindow, []uint32{2, 0, 0, 0, 0})
 	case "minimize":
 		err = sendWindowMessage(conn, screen.Root, window, atoms.wmChangeState, []uint32{3, 0, 0, 0, 0})
 	case "maximize":
 		err = sendWindowStateMessage(conn, screen.Root, window, atoms, 1)
 	case "restore":
 		if err = sendWindowStateMessage(conn, screen.Root, window, atoms, 0); err == nil {
-			err = xproto.MapWindowChecked(conn, window).Check()
+			if err = xproto.MapWindowChecked(conn, window).Check(); err == nil {
+				err = sendWindowMessage(conn, screen.Root, window, atoms.netActiveWindow, []uint32{2, 0, 0, 0, 0})
+			}
 		}
 	case "close":
 		err = sendWindowMessage(conn, screen.Root, window, atoms.netCloseWindow, []uint32{0, 0, 0, 0, 0})
@@ -130,7 +132,7 @@ func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest
 			return nil, errors.New("window geometry is outside the X11 coordinate range")
 		}
 		err = sendWindowMessage(conn, screen.Root, window, atoms.netMoveResizeWindow,
-			[]uint32{1 | 0xF00, uint32(int32(req.X)), uint32(int32(req.Y)), uint32(req.Width), uint32(req.Height)})
+			[]uint32{1 | 0xF00 | 0x2000, uint32(int32(req.X)), uint32(int32(req.Y)), uint32(req.Width), uint32(req.Height)})
 	default:
 		return nil, fmt.Errorf("unsupported window action %q", req.Action)
 	}
@@ -181,7 +183,7 @@ func internWindowAtoms(conn *xgb.Conn) (x11WindowAtoms, error) {
 	}
 	values := make([]xproto.Atom, len(names))
 	for i, name := range names {
-		reply, err := xproto.InternAtom(conn, true, uint16(len(name)), name).Reply()
+		reply, err := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
 		if err != nil {
 			return x11WindowAtoms{}, fmt.Errorf("intern X11 atom %s: %w", name, err)
 		}

@@ -97,7 +97,7 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 		t.Fatalf("expected >= 24 Phase 1+2 tools, got %d", len(listRes.Tools))
 	}
 
-	// Test screen_info and the screen_capture image plus temporary file path.
+	// Test screen_info and the default screen_capture image plus coordinate metadata.
 	dispRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "screen_info",
 		Arguments: map[string]any{},
@@ -114,22 +114,29 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 		t.Fatalf("screen_capture failed: err=%v res=%+v", err, capRes)
 	}
 	if len(capRes.Content) != 2 {
-		t.Fatalf("expected a temporary path and ImageContent from screen_capture, got %d items", len(capRes.Content))
+		t.Fatalf("expected an ImageContent and metadata from screen_capture, got %d items", len(capRes.Content))
 	}
-	pathContent, ok := capRes.Content[0].(*mcp.TextContent)
+	if image, ok := capRes.Content[0].(*mcp.ImageContent); !ok || image.MIMEType != "image/jpeg" || len(image.Data) == 0 {
+		t.Fatalf("expected a non-empty image/jpeg result, got %#v", capRes.Content[0])
+	}
+	metadataContent, ok := capRes.Content[1].(*mcp.TextContent)
 	if !ok {
-		t.Fatalf("expected a text path from screen_capture, got %#v", capRes.Content[0])
+		t.Fatalf("expected JSON metadata from screen_capture, got %#v", capRes.Content[1])
 	}
-	path, _, found := strings.Cut(strings.TrimPrefix(pathContent.Text, "Screenshot saved to temporary file: "), ". Use fs_read")
-	if !found {
-		t.Fatalf("screen_capture returned no usable temporary path: %q", pathContent.Text)
+	var captureMetadata map[string]any
+	if err := json.Unmarshal([]byte(metadataContent.Text), &captureMetadata); err != nil {
+		t.Fatalf("decode screenshot metadata: %v", err)
 	}
-	defer os.Remove(path)
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("screen_capture temporary file is not accessible: %v", err)
+	for _, field := range []string{"image_width", "image_height", "origin_x", "origin_y", "source_width", "source_height", "scale_x", "scale_y"} {
+		if _, ok := captureMetadata[field]; !ok {
+			t.Errorf("screen_capture metadata is missing %q: %#v", field, captureMetadata)
+		}
 	}
-	if image, ok := capRes.Content[1].(*mcp.ImageContent); !ok || image.MIMEType != "image/jpeg" || len(image.Data) == 0 {
-		t.Fatalf("expected a non-empty image/jpeg result, got %#v", capRes.Content[1])
+	if _, ok := captureMetadata["screenshot_path"]; ok {
+		t.Fatalf("default screen_capture unexpectedly saved a temporary file: %#v", captureMetadata)
+	}
+	if _, ok := captureMetadata["ocr_text"]; ok {
+		t.Fatalf("default screen_capture unexpectedly ran OCR: %#v", captureMetadata)
 	}
 
 	// Test window_list.

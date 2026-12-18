@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/godbus/dbus/v5"
@@ -24,11 +25,13 @@ const (
 	atspiCoordinateScreen    = uint32(0)
 	atspiStateEnabled        = uint32(8)
 	atspiStateEditable       = uint32(7)
+	atspiStateCollapsed      = uint32(5)
 	atspiStateSensitive      = uint32(24)
 	atspiStateShowing        = uint32(25)
 	atspiStateVisible        = uint32(30)
 	atspiMaxVisitedNodes     = 5000
 	atspiMaxDepth            = 64
+	atspiMaxConcurrentNodes  = 8
 )
 
 type atspiObjectRef struct {
@@ -238,76 +241,133 @@ func inspectATSPIDescendants(ctx context.Context, conn *dbus.Conn, root atspiObj
 	if err != nil {
 		return nil, fmt.Errorf("read AT-SPI window children: %w", err)
 	}
-	nodes := make([]atspiTreeNode, 0, len(queue))
-	for _, ref := range queue {
-		nodes = append(nodes, atspiTreeNode{ref: ref, depth: 1})
-	}
+	nodes := appendATSPINodes(nil, queue, 1)
 	visited := make(map[string]struct{})
 	results := make([]UIElement, 0, min(maxElements, 64))
 	query := strings.ToLower(strings.TrimSpace(opts.Query))
 
-	for cursor := 0; cursor < len(nodes); cursor++ {
+	for cursor := 0; cursor < len(nodes); {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if cursor >= atspiMaxVisitedNodes {
-			return nil, fmt.Errorf("AT-SPI tree exceeded the %d-node inspection limit; narrow the query", atspiMaxVisitedNodes)
-		}
-		node := nodes[cursor]
-		key := node.ref.BusName + string(node.ref.Path)
-		if _, ok := visited[key]; ok {
-			continue
-		}
-		visited[key] = struct{}{}
+		batchEnd := min(cursor+atspiMaxConcurrentNodes, len(nodes))
+		batch := nodes[cursor:batchEnd]
+		cursor = batchEnd
 
-		if node.depth < atspiMaxDepth {
-			children, err := atspiChildren(ctx, conn, node.ref)
-			if err == nil {
-				for _, child := range children {
-					nodes = append(nodes, atspiTreeNode{ref: child, depth: node.depth + 1})
+		nodeResults := make([]atspiNodeResult, len(batch))
+		var workers sync.WaitGroup
+		for i, node := range batch {
+			key := node.ref.BusName + string(node.ref.Path)
+			if _, ok := visited[key]; ok {
+				continue
+			}
+			visited[key] = struct{}{}
+			workers.Add(1)
+			go func(index int, node atspiTreeNode) {
+				defer workers.Done()
+				nodeResults[index] = inspectATSPINode(ctx, conn, node, opts.InteractiveOnly, query)
+			}(i, node)
+		}
+		workers.Wait()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		for _, nodeResult := range nodeResults {
+			if nodeResult.include {
+				results = append(results, nodeResult.element)
+				if len(results) >= maxElements {
+					return results, nil
 				}
 			}
-		}
-
-		element, include, err := atspiElement(ctx, conn, node.ref, opts.InteractiveOnly, query)
-		if err == nil && include {
-			results = append(results, element)
-			if len(results) >= maxElements {
-				break
+			if nodeResult.childrenErr == nil {
+				nodes = appendATSPINodes(nodes, nodeResult.children, nodeResult.depth+1)
 			}
 		}
 	}
 	return results, nil
 }
 
-func atspiElement(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, interactiveOnly bool, query string) (UIElement, bool, error) {
-	properties, err := atspiProperties(ctx, conn, ref)
-	if err != nil {
-		return UIElement{}, false, err
-	}
-	name := atspiStringProperty(properties, "Name")
-	automationID := atspiStringProperty(properties, "AccessibleId")
-	if query != "" && !strings.Contains(strings.ToLower(name), query) && !strings.Contains(strings.ToLower(automationID), query) {
-		return UIElement{}, false, nil
+type atspiNodeResult struct {
+	element     UIElement
+	include     bool
+	children    []atspiObjectRef
+	childrenErr error
+	depth       int
+}
+
+func inspectATSPINode(ctx context.Context, conn *dbus.Conn, node atspiTreeNode, interactiveOnly bool, query string) atspiNodeResult {
+	result := atspiNodeResult{depth: node.depth}
+	states, err := atspiStates(ctx, conn, node.ref)
+	if err != nil || !atspiTraversable(states) {
+		return result
 	}
 
-	interfaces, err := atspiInterfaces(ctx, conn, ref)
-	if err != nil || !containsString(interfaces, atspiComponentInterface) {
-		return UIElement{}, false, err
+	var childResults chan atspiChildrenResult
+	if node.depth < atspiMaxDepth {
+		childResults = make(chan atspiChildrenResult, 1)
+		go func() {
+			children, err := atspiChildren(ctx, conn, node.ref)
+			childResults <- atspiChildrenResult{children: children, err: err}
+		}()
 	}
-	role, err := atspiRoleName(ctx, conn, ref)
-	if err != nil {
-		return UIElement{}, false, err
+
+	result.element, result.include, _ = atspiElementWithStates(ctx, conn, node.ref, interactiveOnly, query, states)
+	if childResults != nil {
+		children := <-childResults
+		result.children = children.children
+		result.childrenErr = children.err
 	}
+	return result
+}
+
+func appendATSPINodes(nodes []atspiTreeNode, children []atspiObjectRef, depth int) []atspiTreeNode {
+	remaining := atspiMaxVisitedNodes - len(nodes)
+	if remaining <= 0 {
+		return nodes
+	}
+	if len(children) > remaining {
+		children = children[:remaining]
+	}
+	for _, child := range children {
+		nodes = append(nodes, atspiTreeNode{ref: child, depth: depth})
+	}
+	return nodes
+}
+
+type atspiChildrenResult struct {
+	children []atspiObjectRef
+	err      error
+}
+
+func atspiElement(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, interactiveOnly bool, query string) (UIElement, bool, error) {
 	states, err := atspiStates(ctx, conn, ref)
 	if err != nil {
 		return UIElement{}, false, err
 	}
-	if !atspiVisible(states) {
+	return atspiElementWithStates(ctx, conn, ref, interactiveOnly, query, states)
+}
+
+func atspiElementWithStates(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, interactiveOnly bool, query string, states []uint32) (UIElement, bool, error) {
+	if !atspiTraversable(states) {
 		return UIElement{}, false, nil
 	}
-	editable := containsString(interfaces, atspiEditableInterface) || atspiHasState(states, atspiStateEditable)
-	if interactiveOnly && !atspiInteractive(role, interfaces, editable) {
+
+	data, err := readATSPIElementData(ctx, conn, ref)
+	if err != nil {
+		return UIElement{}, false, err
+	}
+	name := atspiStringProperty(data.properties, "Name")
+	automationID := atspiStringProperty(data.properties, "AccessibleId")
+	if query != "" && !strings.Contains(strings.ToLower(name), query) && !strings.Contains(strings.ToLower(automationID), query) {
+		return UIElement{}, false, nil
+	}
+
+	if !containsString(data.interfaces, atspiComponentInterface) {
+		return UIElement{}, false, nil
+	}
+	editable := containsString(data.interfaces, atspiEditableInterface) || atspiHasState(states, atspiStateEditable)
+	if interactiveOnly && !atspiInteractive(data.role, data.interfaces, editable) {
 		return UIElement{}, false, nil
 	}
 	if !interactiveOnly && name == "" && automationID == "" {
@@ -321,7 +381,7 @@ func atspiElement(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, inte
 	x, y, width, height := int(rect.X), int(rect.Y), int(rect.Width), int(rect.Height)
 	return UIElement{
 		Name:         name,
-		ControlType:  atspiControlType(role, editable),
+		ControlType:  atspiControlType(data.role, editable),
 		AutomationID: automationID,
 		X:            x,
 		Y:            y,
@@ -331,6 +391,57 @@ func atspiElement(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, inte
 		CenterY:      y + height/2,
 		Enabled:      atspiHasState(states, atspiStateEnabled) || atspiHasState(states, atspiStateSensitive),
 	}, true, nil
+}
+
+type atspiElementDataResult struct {
+	properties map[string]dbus.Variant
+	interfaces []string
+	role       string
+	err        error
+}
+
+type atspiElementDetails struct {
+	properties map[string]dbus.Variant
+	interfaces []string
+	role       string
+}
+
+func readATSPIElementData(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef) (atspiElementDetails, error) {
+	results := make(chan atspiElementDataResult, 3)
+	go func() {
+		properties, err := atspiProperties(ctx, conn, ref)
+		results <- atspiElementDataResult{properties: properties, err: err}
+	}()
+	go func() {
+		interfaces, err := atspiInterfaces(ctx, conn, ref)
+		results <- atspiElementDataResult{interfaces: interfaces, err: err}
+	}()
+	go func() {
+		role, err := atspiRoleName(ctx, conn, ref)
+		results <- atspiElementDataResult{role: role, err: err}
+	}()
+
+	var data atspiElementDetails
+	var firstErr error
+	for range 3 {
+		result := <-results
+		if firstErr == nil && result.err != nil {
+			firstErr = result.err
+		}
+		if result.properties != nil {
+			data.properties = result.properties
+		}
+		if result.interfaces != nil {
+			data.interfaces = result.interfaces
+		}
+		if result.role != "" {
+			data.role = result.role
+		}
+	}
+	if firstErr != nil {
+		return atspiElementDetails{}, firstErr
+	}
+	return data, nil
 }
 
 func atspiChildren(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef) ([]atspiObjectRef, error) {
@@ -394,6 +505,10 @@ func atspiVisible(states []uint32) bool {
 		return true
 	}
 	return atspiHasState(states, atspiStateShowing) || atspiHasState(states, atspiStateVisible)
+}
+
+func atspiTraversable(states []uint32) bool {
+	return atspiVisible(states) && !atspiHasState(states, atspiStateCollapsed)
 }
 
 func atspiHasState(states []uint32, state uint32) bool {
