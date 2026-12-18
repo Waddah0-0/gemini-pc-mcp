@@ -1,4 +1,4 @@
-//go:build windows
+﻿//go:build windows
 
 package overlay
 
@@ -227,9 +227,9 @@ func New(opts Options) Overlay {
 		baseR:     r,
 		baseG:     g,
 		baseB:     b,
-		accentR:   139, // Gemini violet (#8B5CF6)
-		accentG:   92,
-		accentB:   246,
+		accentR:   96,  // Soft sky blue (#60A5FA) for clean inset vignette gradient
+		accentG:   165,
+		accentB:   250,
 		thickness: thickness,
 		idleMs:    uint32(idle.Milliseconds()),
 		label:     "Gemini is controlling your PC",
@@ -342,9 +342,9 @@ func (o *winOverlay) runLoop() {
 		0, 0, hInst, 0,
 	)
 
-	pillW, pillH := 340, 36
+	pillW, pillH := 284, 30
 	pillX := (o.screenW - pillW) / 2
-	pillY := 14
+	pillY := 12
 	titlePill, _ := windows.UTF16PtrFromString("Gemini PC Control Status")
 	o.pillHwnd, _, _ = procCreateWindowExW.Call(
 		exStyle,
@@ -360,19 +360,22 @@ func (o *winOverlay) runLoop() {
 		return
 	}
 
-	// Exclude both overlay windows from screen_capture so Gemini's vision is never obstructed.
-	procSetWindowDisplayAffinity.Call(o.borderHwnd, wdaExclCap)
+	if o.opts.HideInCapture {
+		procSetWindowDisplayAffinity.Call(o.borderHwnd, wdaExclCap)
+		if o.pillHwnd != 0 {
+			procSetWindowDisplayAffinity.Call(o.pillHwnd, wdaExclCap)
+		}
+	}
 	if o.pillHwnd != 0 {
-		procSetWindowDisplayAffinity.Call(o.pillHwnd, wdaExclCap)
-		procSetLayeredWindowAttributes.Call(o.pillHwnd, 0, 232, lwaAlpha)
-		rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(pillW+1), uintptr(pillH+1), 18, 18)
+		procSetLayeredWindowAttributes.Call(o.pillHwnd, 0, 240, lwaAlpha)
+		rgn, _, _ := procCreateRoundRectRgn.Call(0, 0, uintptr(pillW+1), uintptr(pillH+1), 15, 15)
 		if rgn != 0 {
 			procSetWindowRgn.Call(o.pillHwnd, rgn, 1)
 		}
 	}
 
-	// Pre-render the initial border frame.
-	o.renderBorder(220)
+	// Pre-render the initial soft inset vignette.
+	o.renderBorder(215)
 	close(o.readyCh)
 
 	var msg winMsg
@@ -399,14 +402,14 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			ov.visible = true
 			ov.mu.Unlock()
 			if !wasVisible {
-				ov.renderBorder(220)
+				ov.renderBorder(215)
 				procShowWindow.Call(ov.borderHwnd, swShowNoAct)
 				procSetWindowPos.Call(ov.borderHwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
 				if ov.pillHwnd != 0 {
 					procShowWindow.Call(ov.pillHwnd, swShowNoAct)
 					procSetWindowPos.Call(ov.pillHwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
 				}
-				procSetTimer.Call(hwnd, timerPulseID, 60, 0)
+				procSetTimer.Call(hwnd, timerPulseID, 55, 0)
 			}
 			if ov.pillHwnd != 0 {
 				procInvalidateRect.Call(ov.pillHwnd, 0, 1)
@@ -430,11 +433,11 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			case timerPulseID:
 				ov.mu.Lock()
 				vis := ov.visible
-				ov.phase += 0.14
+				ov.phase += 0.11
 				ph := ov.phase
 				ov.mu.Unlock()
 				if vis {
-					// Smooth breathing glow opacity between 155 and 235.
+					// Smooth breathing inset vignette opacity between 155 and 235.
 					alpha := byte(195 + 40*math.Sin(ph))
 					ov.updateBorderAlpha(alpha)
 				}
@@ -493,16 +496,19 @@ func (o *winOverlay) hideNow() {
 	}
 }
 
-// renderBorder builds a 32-bit premultiplied BGRA DIB with a feathered Gemini blue-to-violet glow
-// along all 4 screen edges and commits it with UpdateLayeredWindow.
+// renderBorder builds a 32-bit premultiplied BGRA DIB with a soft inset vignette fading inward
+// from all 4 screen edges and commits it with UpdateLayeredWindow.
 func (o *winOverlay) renderBorder(constAlpha byte) {
 	w, h := o.screenW, o.screenH
 	if w <= 0 || h <= 0 {
 		return
 	}
-	glow := o.thickness * 2
-	if glow < 12 {
-		glow = 12
+	glow := o.thickness * 4
+	if glow < 28 {
+		glow = 28
+	}
+	if glow > 56 {
+		glow = 56
 	}
 
 	screenDC, _, _ := procGetDC.Call(0)
@@ -542,52 +548,63 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 	defer procSelectObject.Call(memDC, oldObj)
 
 	pix := make([]byte, w*h*4)
+	gf := float64(glow)
 
-	paintPixel := func(x, y, dist int) {
-		if dist >= glow {
+	paintPixel := func(x, y int) {
+		dx := min(x, w-1-x)
+		dy := min(y, h-1-y)
+		if dx >= glow && dy >= glow {
 			return
 		}
-		// Quadratic falloff: crisp bright edge fading softly inward.
-		t := 1.0 - float64(dist)/float64(glow)
-		alpha := t * t
-		if dist < o.thickness/2 {
-			alpha = 0.92 + 0.08*t
+		// Smooth inset vignette falloff from both axes combined cleanly at corners.
+		var fx, fy float64
+		if dx < glow {
+			t := 1.0 - float64(dx)/gf
+			fx = math.Pow(t, 2.35)
 		}
-		// Subtle horizontal+vertical gradient from baseColor (Gemini blue) to accentColor (violet).
+		if dy < glow {
+			t := 1.0 - float64(dy)/gf
+			fy = math.Pow(t, 2.35)
+		}
+		// Screen-blend the horizontal and vertical vignette falloffs so corners stay silky without creases.
+		falloff := 1.0 - (1.0-fx)*(1.0-fy)
+		// Cap max inset alpha (~0.62) with a crisp 2px inner hairline rim so it looks refined, not heavy.
+		alpha := falloff * 0.62
+		if dx <= 1 || dy <= 1 {
+			alpha = math.Max(alpha, 0.85)
+		}
+
+		// Clean cobalt-to-sky perimeter gradient.
 		mix := (float64(x)/float64(w) + float64(y)/float64(h)) * 0.5
 		r := float64(o.baseR)*(1-mix) + float64(o.accentR)*mix
 		g := float64(o.baseG)*(1-mix) + float64(o.accentG)*mix
 		b := float64(o.baseB)*(1-mix) + float64(o.accentB)*mix
 
 		aByte := uint8(math.Min(255, alpha*255))
-		// Premultiply RGB by alpha for AC_SRC_ALPHA.
 		idx := (y*w + x) * 4
-		if aByte > pix[idx+3] {
-			pix[idx+0] = uint8(b * alpha)
-			pix[idx+1] = uint8(g * alpha)
-			pix[idx+2] = uint8(r * alpha)
-			pix[idx+3] = aByte
-		}
+		pix[idx+0] = uint8(b * alpha)
+		pix[idx+1] = uint8(g * alpha)
+		pix[idx+2] = uint8(r * alpha)
+		pix[idx+3] = aByte
 	}
 
-	// Only iterate over the 4 thin edge bands (fast: < 3ms even on 4K displays).
+	// Only iterate over the 4 inset edge bands (fast: < 2ms, skips transparent interior).
 	for y := 0; y < glow && y < h; y++ {
 		for x := 0; x < w; x++ {
-			paintPixel(x, y, y)
+			paintPixel(x, y)
 		}
 	}
-	for y := max(0, h-glow); y < h; y++ {
-		d := h - 1 - y
+	for y := max(glow, h-glow); y < h; y++ {
 		for x := 0; x < w; x++ {
-			paintPixel(x, y, d)
+			paintPixel(x, y)
 		}
 	}
-	for y := 0; y < h; y++ {
+	for y := glow; y < h-glow; y++ {
 		for x := 0; x < glow && x < w; x++ {
-			paintPixel(x, y, x)
+			paintPixel(x, y)
 		}
-		for x := max(0, w-glow); x < w; x++ {
-			paintPixel(x, y, w-1-x)
+		for x := max(glow, w-glow); x < w; x++ {
+			paintPixel(x, y)
 		}
 	}
 
@@ -629,34 +646,34 @@ func (o *winOverlay) updateBorderAlpha(alpha byte) {
 }
 
 func (o *winOverlay) paintPill(hdc uintptr) {
-	const pillW, pillH = 340, 36
-	// Dark glass background (#11161F) with Gemini blue border (#4285F4).
-	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(17, 22, 31))
+	const pillW, pillH = 284, 30
+	// Minimal matte obsidian pill (#111114) with subtle 1px neutral hairline border (#2A2A32).
+	bgBrush, _, _ := procCreateSolidBrush.Call(rgb(17, 17, 20))
 	defer procDeleteObject.Call(bgBrush)
-	borderPen, _, _ := procCreatePen.Call(psSolid, 2, rgb(o.baseR, o.baseG, o.baseB))
+	borderPen, _, _ := procCreatePen.Call(psSolid, 1, rgb(42, 42, 50))
 	defer procDeleteObject.Call(borderPen)
 
 	oldBrush, _, _ := procSelectObject.Call(hdc, bgBrush)
 	oldPen, _, _ := procSelectObject.Call(hdc, borderPen)
-	procRoundRect.Call(hdc, 1, 1, pillW-1, pillH-1, 18, 18)
+	procRoundRect.Call(hdc, 0, 0, pillW, pillH, 15, 15)
 	procSelectObject.Call(hdc, oldBrush)
 	procSelectObject.Call(hdc, oldPen)
 
-	// Glowing blue indicator dot on the left.
-	dotBrush, _, _ := procCreateSolidBrush.Call(rgb(o.baseR, o.baseG, o.baseB))
+	// Crisp vibrant cobalt-blue status dot (#1D6BF3).
+	dotBrush, _, _ := procCreateSolidBrush.Call(rgb(29, 107, 243))
 	defer procDeleteObject.Call(dotBrush)
-	dotPen, _, _ := procCreatePen.Call(psSolid, 1, rgb(o.baseR, o.baseG, o.baseB))
+	dotPen, _, _ := procCreatePen.Call(psSolid, 1, rgb(29, 107, 243))
 	defer procDeleteObject.Call(dotPen)
 	ob2, _, _ := procSelectObject.Call(hdc, dotBrush)
 	op2, _, _ := procSelectObject.Call(hdc, dotPen)
-	procEllipse.Call(hdc, 14, 13, 24, 23)
+	procEllipse.Call(hdc, 12, 11, 20, 19)
 	procSelectObject.Call(hdc, ob2)
 	procSelectObject.Call(hdc, op2)
 
 	// Crisp Segoe UI Semibold text.
 	fontFace, _ := windows.UTF16PtrFromString("Segoe UI")
 	hFont, _, _ := procCreateFontW.Call(
-		uintptr(^uint32(14)+1), // -15px height
+		uintptr(^uint32(13)+1), // -14px height
 		0, 0, 0, fwSemiBold, 0, 0, 0, 0, 0, 0, 5, 0,
 		uintptr(unsafe.Pointer(fontFace)),
 	)
@@ -667,15 +684,16 @@ func (o *winOverlay) paintPill(hdc uintptr) {
 	}
 
 	procSetBkMode.Call(hdc, transparentMode)
-	procSetTextColor.Call(hdc, rgb(235, 241, 250))
+	procSetTextColor.Call(hdc, rgb(244, 244, 246))
 
 	o.mu.RLock()
 	txt := o.label
 	o.mu.RUnlock()
 	txtPtr, _ := windows.UTF16PtrFromString(txt)
-	rc := winRect{Left: 32, Top: 0, Right: pillW - 14, Bottom: pillH}
+	rc := winRect{Left: 28, Top: 0, Right: pillW - 12, Bottom: pillH}
 	procDrawTextW.Call(hdc, uintptr(unsafe.Pointer(txtPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&rc)), dtVCenter|dtSingleLine|dtEndEllipsis)
 }
+
 
 func rgb(r, g, b uint8) uintptr {
 	return uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)

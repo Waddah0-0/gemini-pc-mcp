@@ -152,6 +152,7 @@ func cmdStart(args []string) error {
 
 	ov := overlay.New(overlay.Options{
 		Enabled:         cfg.UI.OverlayActive(),
+		HideInCapture:   cfg.UI.HideOverlayInCapture,
 		BorderColorHex:  cfg.UI.BorderColor,
 		BorderThickness: cfg.UI.BorderThickness,
 		IdleHideAfter:   time.Duration(cfg.UI.IdleHideSec) * time.Second,

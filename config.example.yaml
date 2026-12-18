@@ -53,12 +53,14 @@ ui:
   overlay_enabled: true
   # When to show the overlay: "gui" (only during screen/mouse/keyboard/UI tools, default) or "all" (every tool call)
   overlay_mode: "gui"
+  # Hide the glowing inset border and status pill from screenshots and screen recordings (default false)
+  hide_overlay_in_capture: false
   # Smoothly animate mouse movement instead of teleporting the cursor
   smooth_mouse: true
   # Show a Windows system tray icon in the taskbar (or pass --tray)
   tray_enabled: false
-  # Hex color for the glowing screen border (default Gemini blue)
-  border_color: "#4285F4"
+  # Hex color for the glowing inset border (default cobalt blue)
+  border_color: "#1D6BF3"
   # Glow edge thickness in pixels (4 to 32)
   border_thickness: 10
   # Seconds of inactivity before automatically hiding the overlay

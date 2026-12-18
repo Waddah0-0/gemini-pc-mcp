@@ -350,7 +350,9 @@ type batchStep struct {
 type guiBatchInput struct {
 	Actions      []batchStep `json:"actions" jsonschema:"Ordered list of GUI actions to execute in one roundtrip (max 50 steps)"`
 	StepDelayMs  int         `json:"step_delay_ms,omitempty" jsonschema:"Optional pause in milliseconds between steps (default 80, max 2000)"`
-	CaptureAfter bool        `json:"capture_after,omitempty" jsonschema:"If true, capture and return a screenshot after the batch finishes"`
+	CaptureAfter bool        `json:"capture_after,omitempty" jsonschema:"If true, capture and return a screenshot after the batch finishes (defaults to the active window's monitor)"`
+	WindowHandle uint64      `json:"window_handle,omitempty" jsonschema:"Optional window handle to capture when capture_after=true"`
+	DisplayIndex *int        `json:"display_index,omitempty" jsonschema:"Optional monitor index when capture_after=true (0=primary, -1=all monitors; omit to capture the active window's monitor)"`
 	MaxWidth     int         `json:"max_width,omitempty" jsonschema:"Optional screenshot width cap when capture_after=true (default 1280)"`
 	OCR          bool        `json:"ocr,omitempty" jsonschema:"Run local Tesseract OCR on the capture_after screenshot"`
 	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
@@ -504,8 +506,13 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 
 		if in.CaptureAfter {
 			time.Sleep(120 * time.Millisecond)
+			displayIdx := -2 // Active foreground window's monitor by default.
+			if in.DisplayIndex != nil {
+				displayIdx = *in.DisplayIndex
+			}
 			res, err := deps.Platform.CaptureScreen(ctx, platform.ScreenCaptureOptions{
-				DisplayIndex: 0,
+				DisplayIndex: displayIdx,
+				WindowHandle: in.WindowHandle,
 				MaxWidth:     in.MaxWidth,
 				Quality:      75,
 			})
