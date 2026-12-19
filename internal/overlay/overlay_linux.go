@@ -25,6 +25,10 @@ type linuxOverlayCommand struct {
 	label string
 }
 
+type linuxImageRegion struct {
+	x, y, width, height int
+}
+
 type linuxOverlay struct {
 	opts      Options
 	thickness int
@@ -42,6 +46,7 @@ type linuxOverlay struct {
 	phase   float64
 
 	commands  chan linuxOverlayCommand
+	stopCh    chan struct{}
 	readyCh   chan struct{}
 	doneCh    chan struct{}
 	closeOnce sync.Once
@@ -80,6 +85,7 @@ func New(opts Options) Overlay {
 		accentB:   246,
 		label:     "Gemini is controlling your PC",
 		commands:  make(chan linuxOverlayCommand, 32),
+		stopCh:    make(chan struct{}),
 		readyCh:   make(chan struct{}),
 		doneCh:    make(chan struct{}),
 	}
@@ -114,9 +120,9 @@ func (o *linuxOverlay) Hide() {
 
 func (o *linuxOverlay) Close() error {
 	o.closeOnce.Do(func() {
-		o.send(linuxOverlayCommand{kind: 4})
-		<-o.doneCh
+		close(o.stopCh)
 	})
+	<-o.doneCh
 	return nil
 }
 
@@ -139,7 +145,7 @@ func (o *linuxOverlay) run() {
 	defer conn.Close()
 
 	width, height := int(screen.WidthInPixels), int(screen.HeightInPixels)
-	window, gc, depth, visual, colormap, err := createOverlayWindow(conn, screen)
+	window, gc, depth, _, colormap, err := createOverlayWindow(conn, screen)
 	if err != nil {
 		log.Printf("gemini overlay: %v", err)
 		close(o.readyCh)
@@ -156,19 +162,29 @@ func (o *linuxOverlay) run() {
 	}()
 
 	_ = configureOverlayWindow(conn, window)
+	setLinuxOverlayShape(conn, window, width, height, o.thickness)
 	close(o.readyCh)
-
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	pulseTicker := time.NewTicker(60 * time.Millisecond)
-	defer pulseTicker.Stop()
 
 	var idleTimer *time.Timer
 	var idleCh <-chan time.Time
-	pix := make([]byte, width*height*4)
+	bufferSize := linuxOverlayScratchSize(width, height, o.thickness)
+	pix := make([]byte, bufferSize)
+	scratch := make([]byte, bufferSize)
+	var pulseTicker *time.Ticker
+	var pulseCh <-chan time.Time
 
 	for {
 		select {
+		case <-o.stopCh:
+			o.hideOverlay(conn, window)
+			if idleTimer != nil {
+				stopAndDrainTimer(idleTimer)
+				idleTimer.Stop()
+			}
+			if pulseTicker != nil {
+				pulseTicker.Stop()
+			}
+			return
 		case cmd := <-o.commands:
 			switch cmd.kind {
 			case 1, 2:
@@ -178,13 +194,17 @@ func (o *linuxOverlay) run() {
 				o.visible = true
 				o.mu.Unlock()
 				if !wasVisible {
-					o.renderOverlay(conn, window, gc, depth, visual, width, height, pix, 220)
+					pulseTicker = time.NewTicker(60 * time.Millisecond)
+					pulseCh = pulseTicker.C
+				}
+				if !wasVisible {
+					o.renderOverlay(conn, window, gc, depth, width, height, pix, scratch, 220)
 					if err := xproto.MapWindowChecked(conn, window).Check(); err != nil {
 						log.Printf("gemini overlay: map window=%#x gc=%#x: %v", window, gc, err)
 					}
 					conn.Sync()
 				} else {
-					o.renderOverlay(conn, window, gc, depth, visual, width, height, pix, 220)
+					o.renderOverlay(conn, window, gc, depth, width, height, pix, scratch, 220)
 				}
 				if idleTimer == nil {
 					idleTimer = time.NewTimer(o.idleAfter)
@@ -198,19 +218,17 @@ func (o *linuxOverlay) run() {
 				o.mu.Lock()
 				o.visible = false
 				o.mu.Unlock()
+				if pulseTicker != nil {
+					pulseTicker.Stop()
+					pulseTicker = nil
+					pulseCh = nil
+				}
 				if idleTimer != nil {
 					stopAndDrainTimer(idleTimer)
 				}
 				idleCh = nil
-			case 4:
-				o.hideOverlay(conn, window)
-				if idleTimer != nil {
-					stopAndDrainTimer(idleTimer)
-					idleTimer.Stop()
-				}
-				return
 			}
-		case <-pulseTicker.C:
+		case <-pulseCh:
 			o.mu.Lock()
 			visible := o.visible
 			if visible {
@@ -219,15 +237,19 @@ func (o *linuxOverlay) run() {
 			o.mu.Unlock()
 			if visible {
 				alpha := byte(195 + 40*math.Sin(o.currentPhase()))
-				o.renderOverlay(conn, window, gc, depth, visual, width, height, pix, alpha)
+				o.renderOverlay(conn, window, gc, depth, width, height, pix, scratch, alpha)
 			}
 		case <-idleCh:
 			o.hideOverlay(conn, window)
 			o.mu.Lock()
 			o.visible = false
 			o.mu.Unlock()
+			if pulseTicker != nil {
+				pulseTicker.Stop()
+				pulseTicker = nil
+				pulseCh = nil
+			}
 			idleCh = nil
-		case <-ticker.C:
 		}
 	}
 }
@@ -288,8 +310,8 @@ func createOverlayWindow(conn *xgb.Conn, screen *xproto.ScreenInfo) (xproto.Wind
 	valueMask := uint32(xproto.CwOverrideRedirect | xproto.CwEventMask)
 	values := []uint32{1, 0}
 	if argb {
-		valueMask |= xproto.CwColormap
-		values = append(values, uint32(colormap))
+		valueMask |= xproto.CwBackPixel | xproto.CwBorderPixel | xproto.CwColormap
+		values = []uint32{0, 0, 1, 0, uint32(colormap)}
 	}
 	if err := xproto.CreateWindowChecked(conn, depth, window, screen.Root,
 		0, 0, screen.WidthInPixels, screen.HeightInPixels, 0,
@@ -325,7 +347,7 @@ func findOverlayVisual(screen *xproto.ScreenInfo) (byte, xproto.Visualid, bool) 
 			continue
 		}
 		for _, visual := range allowed.Visuals {
-			if visual.Class == 5 { // TrueColor
+			if visual.Class == 4 {
 				return 32, visual.VisualId, true
 			}
 		}
@@ -351,8 +373,6 @@ func configureOverlayWindow(conn *xgb.Conn, window xproto.Window) error {
 		}
 	}
 
-	// Empty input region makes the overlay receive no pointer or keyboard input.
-	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkInput, 0, window, 0, 0, nil).Check()
 	return nil
 }
 
@@ -381,57 +401,114 @@ func stopAndDrainTimer(timer *time.Timer) {
 	}
 }
 
-func (o *linuxOverlay) renderOverlay(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, depth byte, visual xproto.Visualid, width, height int, pix []byte, alpha byte) {
-	if depth != 32 {
-		o.renderFallbackShape(conn, window, gc, depth, width, height)
-		return
-	}
-	clearLinuxPixels(pix)
-	o.paintLinuxEdges(pix, width, height)
-	o.paintLinuxStatusPill(pix, width, height)
-	applyLinuxOverlayAlpha(pix, alpha)
-	putLinuxImageTiles(conn, window, gc, depth, pix, width, height)
-
-	rectangles := linuxOverlayShapeRectangles(width, height)
-	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkBounding, 0, window, 0, 0, rectangles).Check()
-	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkInput, 0, window, 0, 0, nil).Check()
-	conn.Sync()
-}
-
-func clearLinuxPixels(pix []byte) {
-	clear(pix)
-}
-
-func (o *linuxOverlay) paintLinuxEdges(pix []byte, width, height int) {
-	glow := linuxGlowFadePixels
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			dist := y
-			if height-1-y < dist {
-				dist = height - 1 - y
-			}
-			if dist >= glow {
-				continue
-			}
-			t := 1.0 - float64(dist)/float64(glow)
-			pixelAlpha := t * t * (3.0 - 2.0*t)
-			mix := (float64(x)/float64(max(width, 1)) + float64(y)/float64(max(height, 1))) * 0.5
-			r := float64(o.baseR)*(1-mix) + float64(o.accentR)*mix
-			g := float64(o.baseG)*(1-mix) + float64(o.accentG)*mix
-			b := float64(o.baseB)*(1-mix) + float64(o.accentB)*mix
-			idx := (y*width + x) * 4
-			pix[idx] = uint8(r)
-			pix[idx+1] = uint8(g)
-			pix[idx+2] = uint8(b)
-			pix[idx+3] = uint8(math.Min(255, pixelAlpha*255))
+func (o *linuxOverlay) renderOverlay(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, depth byte, width, height int, pix, scratch []byte, alpha byte) {
+	regions := linuxOverlayImageRegions(width, height, o.thickness)
+	for _, region := range regions {
+		pixels := pix[:region.width*region.height*4]
+		clear(pixels)
+		if region.y == 14 && region.width == 340 && region.height == 36 {
+			o.paintLinuxStatusPill(pixels, region.width, region.height, 0, 0)
+		} else if depth == 32 {
+			o.paintLinuxEdgeRegion(pixels, width, height, region)
+		} else {
+			o.paintLinuxFallbackEdgeRegion(pixels, width, height, region)
+		}
+		if err := putLinuxImageRegion(conn, window, gc, depth, pixels, region, scratch, alpha); err != nil {
+			log.Printf("gemini overlay: put image region (%d,%d): %v", region.x, region.y, err)
+			return
 		}
 	}
 }
 
-func (o *linuxOverlay) paintLinuxStatusPill(pix []byte, width, height int) {
+func linuxOverlayImageRegions(width, height, thickness int) []linuxImageRegion {
+	glowX, glowY := min(thickness, width), min(thickness, height)
+	if glowX <= 0 || glowY <= 0 {
+		return nil
+	}
+	regions := []linuxImageRegion{
+		{x: 0, y: 0, width: width, height: glowY},
+	}
+	if height > glowY {
+		regions = append(regions,
+			linuxImageRegion{x: 0, y: height - glowY, width: width, height: glowY})
+	}
+	if height > 2*glowY {
+		regions = append(regions,
+			linuxImageRegion{x: 0, y: glowY, width: glowX, height: height - 2*glowY},
+			linuxImageRegion{x: width - glowX, y: glowY, width: glowX, height: height - 2*glowY})
+	}
 	const pillW, pillH = 340, 36
-	x0 := (width - pillW) / 2
-	y0 := 14
+	pillX, pillY := (width-pillW)/2, 14
+	if pillX >= 0 && pillY+pillH <= height {
+		regions = append(regions, linuxImageRegion{x: pillX, y: pillY, width: pillW, height: pillH})
+	}
+	return regions
+}
+
+func linuxOverlayScratchSize(width, height, thickness int) int {
+	size := 0
+	for _, region := range linuxOverlayImageRegions(width, height, thickness) {
+		size = max(size, region.width*region.height*4)
+	}
+	return size
+}
+
+func setLinuxPixel(pix []byte, width, x, y int, r, g, b, alpha uint8) {
+	if width <= 0 || x < 0 || y < 0 {
+		return
+	}
+	height := len(pix) / (4 * width)
+	if x >= width || y >= height {
+		return
+	}
+	idx := (y*width + x) * 4
+	pix[idx], pix[idx+1], pix[idx+2], pix[idx+3] = r, g, b, alpha
+}
+
+func (o *linuxOverlay) paintLinuxEdgePixel(pix []byte, targetWidth, screenWidth, screenHeight, x, y, localX, localY, dist int) {
+	glow := o.thickness
+	if dist >= glow {
+		return
+	}
+	t := 1.0 - float64(dist)/float64(glow)
+	pixelAlpha := t * t * (3.0 - 2.0*t)
+	mix := (float64(x)/float64(max(screenWidth, 1)) + float64(y)/float64(max(screenHeight, 1))) * 0.5
+	r := float64(o.baseR)*(1-mix) + float64(o.accentR)*mix
+	g := float64(o.baseG)*(1-mix) + float64(o.accentG)*mix
+	b := float64(o.baseB)*(1-mix) + float64(o.accentB)*mix
+	setLinuxPixel(pix, targetWidth, localX, localY, uint8(r), uint8(g), uint8(b), uint8(math.Min(255, pixelAlpha*255)))
+}
+
+func (o *linuxOverlay) paintLinuxEdges(pix []byte, width, height int) {
+	o.paintLinuxEdgeRegion(pix, width, height, linuxImageRegion{width: width, height: height})
+}
+
+func (o *linuxOverlay) paintLinuxEdgeRegion(pix []byte, screenWidth, screenHeight int, region linuxImageRegion) {
+	for y := 0; y < region.height; y++ {
+		for x := 0; x < region.width; x++ {
+			globalX, globalY := region.x+x, region.y+y
+			dist := min(min(globalX, screenWidth-1-globalX), min(globalY, screenHeight-1-globalY))
+			o.paintLinuxEdgePixel(pix, region.width, screenWidth, screenHeight, globalX, globalY, x, y, dist)
+		}
+	}
+}
+
+func (o *linuxOverlay) paintLinuxFallbackEdges(pix []byte, width, height int) {
+	o.paintLinuxFallbackEdgeRegion(pix, width, height, linuxImageRegion{width: width, height: height})
+}
+
+func (o *linuxOverlay) paintLinuxFallbackEdgeRegion(pix []byte, screenWidth, screenHeight int, region linuxImageRegion) {
+	for y := 0; y < region.height; y++ {
+		for x := 0; x < region.width; x++ {
+			globalX, globalY := region.x+x, region.y+y
+			r, g, b := o.linuxFallbackPixel(globalX, globalY, screenWidth, screenHeight)
+			setLinuxPixel(pix, region.width, x, y, r, g, b, 255)
+		}
+	}
+}
+
+func (o *linuxOverlay) paintLinuxStatusPill(pix []byte, width, height, x0, y0 int) {
+	const pillW, pillH = 340, 36
 	if x0 < 0 {
 		x0 = 0
 	}
@@ -447,8 +524,7 @@ func (o *linuxOverlay) paintLinuxStatusPill(pix []byte, width, height int) {
 			if !linuxPillInsideRoundRect(x-x0, y-y0, pillW, pillH, 18) {
 				continue
 			}
-			idx := (y*width + x) * 4
-			pix[idx], pix[idx+1], pix[idx+2], pix[idx+3] = 17, 22, 31, 232
+			setLinuxPixel(pix, width, x, y, 17, 22, 31, 232)
 		}
 	}
 	linuxDrawPillBorder(pix, width, x0, y0, pillW, pillH, 18, o.baseR, o.baseG, o.baseB)
@@ -511,15 +587,7 @@ func linuxDrawFilledCircle(pix []byte, width, height, cx, cy, radius int, r, g, 
 }
 
 func linuxSetPixel(pix []byte, width, x, y int, r, g, b, alpha uint8) {
-	if x < 0 || y < 0 {
-		return
-	}
-	heightFromLen := len(pix) / (4 * width)
-	if x >= width || y >= heightFromLen {
-		return
-	}
-	idx := (y*width + x) * 4
-	pix[idx], pix[idx+1], pix[idx+2], pix[idx+3] = r, g, b, alpha
+	setLinuxPixel(pix, width, x, y, r, g, b, alpha)
 }
 
 func linuxDrawText(pix []byte, width, height, x, y, maxTextX int, r, g, b uint8, text string) {
@@ -555,126 +623,138 @@ func linuxDrawTextEllipsis(pix []byte, width, height, x, y int, r, g, b uint8) {
 	_ = height
 }
 
+var linuxBitmapFont = map[rune][7]byte{
+	'A':  {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+	'B':  {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},
+	'C':  {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},
+	'D':  {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E},
+	'E':  {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},
+	'F':  {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10},
+	'G':  {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E},
+	'H':  {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
+	'I':  {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F},
+	'J':  {0x01, 0x01, 0x01, 0x01, 0x11, 0x11, 0x0E},
+	'K':  {0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11},
+	'L':  {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},
+	'M':  {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
+	'N':  {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},
+	'O':  {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+	'P':  {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
+	'Q':  {0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D},
+	'R':  {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},
+	'S':  {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
+	'T':  {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},
+	'U':  {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
+	'V':  {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},
+	'W':  {0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A},
+	'X':  {0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11},
+	'Y':  {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},
+	'Z':  {0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F},
+	'a':  {0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F},
+	'b':  {0x10, 0x10, 0x16, 0x19, 0x10, 0x10, 0x10},
+	'c':  {0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E},
+	'd':  {0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F},
+	'e':  {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0F},
+	'f':  {0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08},
+	'g':  {0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E},
+	'h':  {0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11},
+	'i':  {0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E},
+	'j':  {0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C},
+	'k':  {0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12},
+	'l':  {0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},
+	'm':  {0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15},
+	'n':  {0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11},
+	'o':  {0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E},
+	'p':  {0x00, 0x16, 0x19, 0x11, 0x1E, 0x10, 0x10},
+	'q':  {0x00, 0x0D, 0x13, 0x11, 0x0F, 0x01, 0x01},
+	'r':  {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10},
+	's':  {0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E},
+	't':  {0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06},
+	'u':  {0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D},
+	'v':  {0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04},
+	'w':  {0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A},
+	'x':  {0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11},
+	'y':  {0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E},
+	'z':  {0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F},
+	' ':  {0, 0, 0, 0, 0, 0, 0},
+	'?':  {0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04},
+	'/':  {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10},
+	'-':  {0, 0, 0, 0x1F, 0, 0, 0},
+	'.':  {0, 0, 0, 0, 0x0C, 0x0C, 0},
+	':':  {0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0},
+	'\'': {0x0C, 0x0C, 0x04, 0, 0, 0, 0},
+	'·':  {0, 0, 0x04, 0, 0x04, 0, 0},
+}
+
+var linuxBitmapDigits = [10][7]byte{
+	{0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
+	{0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
+	{0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
+	{0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
+	{0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
+	{0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
+	{0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
+	{0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
+	{0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
+	{0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
+}
+
 func linuxBitmapGlyph(char rune) ([7]byte, bool) {
-	font := map[rune][7]byte{
-		'A': {0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
-		'B': {0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E},
-		'C': {0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E},
-		'D': {0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E},
-		'E': {0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F},
-		'G': {0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0E},
-		'H': {0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11},
-		'I': {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x1F},
-		'L': {0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F},
-		'M': {0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11},
-		'N': {0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11},
-		'O': {0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
-		'P': {0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10},
-		'R': {0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11},
-		'S': {0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E},
-		'T': {0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},
-		'U': {0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E},
-		'V': {0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04},
-		'W': {0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A},
-		'Y': {0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04},
-		'a': {0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F},
-		'b': {0x10, 0x10, 0x16, 0x19, 0x10, 0x10, 0x10},
-		'c': {0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E},
-		'd': {0x01, 0x01, 0x0D, 0x13, 0x11, 0x11, 0x0F},
-		'e': {0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0F},
-		'f': {0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08},
-		'g': {0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E},
-		'h': {0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11},
-		'i': {0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E},
-		'l': {0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E},
-		'm': {0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15},
-		'n': {0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11},
-		'o': {0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E},
-		'p': {0x00, 0x16, 0x19, 0x11, 0x1E, 0x10, 0x10},
-		'r': {0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10},
-		's': {0x00, 0x00, 0x0E, 0x10, 0x0E, 0x01, 0x1E},
-		't': {0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06},
-		'u': {0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D},
-		'v': {0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04},
-		'w': {0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A},
-		'y': {0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E},
-		' ': {0, 0, 0, 0, 0, 0, 0},
-		'?': {0x0E, 0x11, 0x01, 0x06, 0x04, 0x00, 0x04},
-		'/': {0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10},
-		'-': {0, 0, 0, 0x1F, 0, 0, 0},
-	}
-	glyph, ok := font[char]
+	glyph, ok := linuxBitmapFont[char]
 	if !ok && char >= '0' && char <= '9' {
-		patterns := [10][7]byte{
-			{0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E},
-			{0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E},
-			{0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F},
-			{0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E},
-			{0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02},
-			{0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E},
-			{0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E},
-			{0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08},
-			{0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E},
-			{0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C},
-		}
-		glyph, ok = patterns[char-'0'], true
+		glyph, ok = linuxBitmapDigits[char-'0'], true
 	}
 	return glyph, ok
 }
 
-func applyLinuxOverlayAlpha(pix []byte, outerAlpha byte) {
-	for i := 3; i < len(pix); i += 4 {
-		pix[i] = uint8(uint16(pix[i]) * uint16(outerAlpha) / 255)
-	}
-}
-
-func linuxOverlayShapeRectangles(width, height int) []xproto.Rectangle {
-	glow := linuxGlowFadePixels
-	rectangles := []xproto.Rectangle{
-		{X: 0, Y: 0, Width: uint16(width), Height: uint16(min(glow, height))},
-		{X: 0, Y: int16(max(0, height-glow)), Width: uint16(width), Height: uint16(min(glow, height))},
-	}
-	const pillW, pillH = 340, 36
-	pillX := (width - pillW) / 2
-	if pillX < 0 {
-		pillX = 0
-	}
-	if pillX+pillW <= width && pillH+14 <= height {
-		rectangles = append(rectangles, xproto.Rectangle{X: int16(pillX), Y: 14, Width: pillW, Height: pillH})
+func linuxOverlayShapeRectangles(width, height, thickness int) []xproto.Rectangle {
+	rectangles := make([]xproto.Rectangle, 0, 5)
+	for _, region := range linuxOverlayImageRegions(width, height, thickness) {
+		rectangles = append(rectangles, xproto.Rectangle{
+			X: int16(region.x), Y: int16(region.y), Width: uint16(region.width), Height: uint16(region.height),
+		})
 	}
 	return rectangles
 }
 
-func putLinuxImageTiles(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, depth byte, source []byte, width, height int) {
-	const tileSize = 240
-	bytesPerPixel := 4
-	tile := make([]byte, tileSize*tileSize*bytesPerPixel)
-	for tileY := 0; tileY < height; tileY += tileSize {
-		tileHeight := min(tileSize, height-tileY)
-		for tileX := 0; tileX < width; tileX += tileSize {
-			tileWidth := min(tileSize, width-tileX)
-			clear(tile)
-			for y := 0; y < tileHeight; y++ {
-				srcStart := ((tileY+y)*width + tileX) * bytesPerPixel
-				dstStart := y * tileWidth * bytesPerPixel
-				copy(tile[dstStart:dstStart+tileWidth*bytesPerPixel], source[srcStart:srcStart+tileWidth*bytesPerPixel])
+func setLinuxOverlayShape(conn *xgb.Conn, window xproto.Window, width, height, thickness int) {
+	rectangles := linuxOverlayShapeRectangles(width, height, thickness)
+	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkBounding, 0, window, 0, 0, rectangles).Check()
+	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkInput, 0, window, 0, 0, nil).Check()
+}
+
+func putLinuxImageRegion(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, depth byte, source []byte, region linuxImageRegion, scratch []byte, outerAlpha byte) error {
+	localRegion := linuxImageRegion{width: region.width, height: region.height}
+	data := encodeLinuxImageRegion(source, region.width, localRegion, depth, outerAlpha, scratch)
+	return xproto.PutImageChecked(conn, xproto.ImageFormatZPixmap, xproto.Drawable(window),
+		gc, uint16(region.width), uint16(region.height), int16(region.x), int16(region.y), 0, depth, data).Check()
+}
+
+func encodeLinuxImageRegion(source []byte, width int, region linuxImageRegion, depth byte, outerAlpha byte, scratch []byte) []byte {
+	rowBytes := region.width * 4
+	data := scratch[:rowBytes*region.height]
+	for y := 0; y < region.height; y++ {
+		srcOffset := ((region.y+y)*width + region.x) * 4
+		dstOffset := y * rowBytes
+		for x := 0; x < region.width; x++ {
+			src := srcOffset + x*4
+			dst := dstOffset + x*4
+			r, g, b, a := source[src], source[src+1], source[src+2], source[src+3]
+			if depth == 32 {
+				a = uint8(uint16(a) * uint16(outerAlpha) / 255)
+				r = uint8(uint16(r) * uint16(a) / 255)
+				g = uint8(uint16(g) * uint16(a) / 255)
+				b = uint8(uint16(b) * uint16(a) / 255)
 			}
-			if err := xproto.PutImageChecked(conn, xproto.ImageFormatZPixmap, xproto.Drawable(window),
-				gc, uint16(tileWidth), uint16(tileHeight), int16(tileX), int16(tileY), 0, depth,
-				tile[:tileHeight*tileWidth*bytesPerPixel]).Check(); err != nil {
-				log.Printf("gemini overlay: put image tile (%d,%d): %v", tileX, tileY, err)
-				return
-			}
+			data[dst], data[dst+1], data[dst+2], data[dst+3] = b, g, r, a
 		}
 	}
+	return data
 }
 
 func (o *linuxOverlay) linuxFallbackPixel(x, y, width, height int) (uint8, uint8, uint8) {
-	glow := linuxGlowFadePixels
-	dist := y
-	if height-1-y < dist {
-		dist = height - 1 - y
-	}
+	glow := o.thickness
+	dist := min(min(x, width-1-x), min(y, height-1-y))
 	if dist >= glow {
 		return 20, 20, 20
 	}
@@ -691,62 +771,8 @@ func (o *linuxOverlay) linuxFallbackPixel(x, y, width, height int) (uint8, uint8
 		uint8(b*pixelAlpha + backdrop*(1-pixelAlpha))
 }
 
-func (o *linuxOverlay) renderFallbackShape(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, depth byte, width, height int) {
-	glow := linuxGlowFadePixels
-	data := make([]byte, width*height*4)
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			dist := y
-			if height-1-y < dist {
-				dist = height - 1 - y
-			}
-			if dist >= glow {
-				continue
-			}
-			idx := (y*width + x) * 4
-			r, g, b := o.linuxFallbackPixel(x, y, width, height)
-			data[idx], data[idx+1], data[idx+2], data[idx+3] = b, g, r, 0xff
-		}
-	}
-	o.paintLinuxStatusPill(data, width, height)
-	const pillW, pillH = 340, 36
-	pillX := (width - pillW) / 2
-	if pillX < 0 {
-		pillX = 0
-	}
-	if pillX+pillW <= width && 14+pillH <= height {
-		for y := 14; y < 14+pillH; y++ {
-			for x := pillX; x < pillX+pillW; x++ {
-				idx := (y*width + x) * 4
-				r, g, b := data[idx], data[idx+1], data[idx+2]
-				data[idx], data[idx+1], data[idx+2] = b, g, r
-			}
-		}
-	}
-	putLinuxImageTiles(conn, window, gc, depth, data, width, height)
-	rectangles := fallbackOverlayShapeRectangles(width, height, linuxGlowFadePixels)
-	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkBounding, 0, window, 0, 0, rectangles).Check()
-	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkInput, 0, window, 0, 0, nil).Check()
-	conn.Sync()
-}
-
 func fallbackOverlayShapeRectangles(width, height, glow int) []xproto.Rectangle {
-	if glow > height {
-		glow = height
-	}
-	rectangles := []xproto.Rectangle{
-		{X: 0, Y: 0, Width: uint16(width), Height: uint16(glow)},
-		{X: 0, Y: int16(height - glow), Width: uint16(width), Height: uint16(glow)},
-	}
-	const pillW, pillH = 340, 36
-	pillX := (width - pillW) / 2
-	if pillX < 0 {
-		pillX = 0
-	}
-	if pillX+pillW <= width && pillH+14 <= height {
-		rectangles = append(rectangles, xproto.Rectangle{X: int16(pillX), Y: 14, Width: pillW, Height: pillH})
-	}
-	return rectangles
+	return linuxOverlayShapeRectangles(width, height, glow)
 }
 
 func parseLinuxHexColor(hexStr string) (uint8, uint8, uint8) {

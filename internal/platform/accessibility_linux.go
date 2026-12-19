@@ -353,7 +353,7 @@ func atspiElementWithStates(ctx context.Context, conn *dbus.Conn, ref atspiObjec
 		return UIElement{}, false, nil
 	}
 
-	data, err := readATSPIElementData(ctx, conn, ref)
+	data, err := readATSPIElementData(ctx, conn, ref, query)
 	if err != nil {
 		return UIElement{}, false, err
 	}
@@ -406,12 +406,23 @@ type atspiElementDetails struct {
 	role       string
 }
 
-func readATSPIElementData(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef) (atspiElementDetails, error) {
-	results := make(chan atspiElementDataResult, 3)
-	go func() {
+func readATSPIElementData(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, query string) (atspiElementDetails, error) {
+	var data atspiElementDetails
+	if query != "" {
 		properties, err := atspiProperties(ctx, conn, ref)
-		results <- atspiElementDataResult{properties: properties, err: err}
-	}()
+		if err != nil {
+			return atspiElementDetails{}, err
+		}
+		data.properties = properties
+		name := strings.ToLower(atspiStringProperty(properties, "Name"))
+		automationID := strings.ToLower(atspiStringProperty(properties, "AccessibleId"))
+		if !strings.Contains(name, query) && !strings.Contains(automationID, query) {
+			return data, nil
+		}
+	}
+
+	resultCount := 2
+	results := make(chan atspiElementDataResult, resultCount)
 	go func() {
 		interfaces, err := atspiInterfaces(ctx, conn, ref)
 		results <- atspiElementDataResult{interfaces: interfaces, err: err}
@@ -420,10 +431,16 @@ func readATSPIElementData(ctx context.Context, conn *dbus.Conn, ref atspiObjectR
 		role, err := atspiRoleName(ctx, conn, ref)
 		results <- atspiElementDataResult{role: role, err: err}
 	}()
+	if query == "" {
+		resultCount++
+		go func() {
+			properties, err := atspiProperties(ctx, conn, ref)
+			results <- atspiElementDataResult{properties: properties, err: err}
+		}()
+	}
 
-	var data atspiElementDetails
 	var firstErr error
-	for range 3 {
+	for range resultCount {
 		result := <-results
 		if firstErr == nil && result.err != nil {
 			firstErr = result.err
