@@ -186,12 +186,12 @@ func smoothMouseMove(targetX, targetY int) error {
 	if dist < 8 {
 		return sendMouseMove(targetX, targetY)
 	}
-	steps := int(math.Round(dist / 90.0))
-	if steps < 8 {
-		steps = 8
-	}
-	if steps > 14 {
+	steps := int(math.Round(dist / 65.0))
+	if steps < 14 {
 		steps = 14
+	}
+	if steps > 22 {
+		steps = 22
 	}
 	for i := 1; i <= steps; i++ {
 		t := easeInOutCubic(float64(i) / float64(steps))
@@ -200,7 +200,7 @@ func smoothMouseMove(targetX, targetY int) error {
 		if err := sendMouseMove(ix, iy); err != nil {
 			return err
 		}
-		time.Sleep(8 * time.Millisecond)
+		time.Sleep(9 * time.Millisecond)
 	}
 	return nil
 }
@@ -439,9 +439,9 @@ func parseVirtualKey(raw string) (vk uint16, extended bool, err error) {
 		return 0x09, false, nil
 	case "esc", "escape":
 		return 0x1B, false, nil
-	case "space", " ":
+	case "space", "spacebar", " ":
 		return 0x20, false, nil
-	case "backspace", "bksp":
+	case "backspace", "bksp", "bs":
 		return 0x08, false, nil
 	case "delete", "del":
 		return 0x2E, true, nil
@@ -463,8 +463,10 @@ func parseVirtualKey(raw string) (vk uint16, extended bool, err error) {
 		return 0x25, true, nil
 	case "right":
 		return 0x27, true, nil
-	case "printscreen", "prtsc":
+	case "printscreen", "prtsc", "prtscn", "print":
 		return 0x2C, true, nil
+	case "menu", "apps":
+		return 0x5D, true, nil
 	case "capslock":
 		return 0x14, false, nil
 	case "f1":
@@ -505,10 +507,40 @@ func parseVirtualKey(raw string) (vk uint16, extended bool, err error) {
 		return 0xB2, true, nil
 	case "media_play_pause", "play_pause":
 		return 0xB3, true, nil
-	case "-", "minus":
+	case "-", "minus", "subtract", "dash", "underscore":
 		return 0xBD, false, nil
-	case "=", "plus", "equal":
+	case "=", "+", "plus", "add", "equal", "equals":
 		return 0xBB, false, nil
+	case "*", "multiply", "numpad_multiply":
+		return 0x6A, false, nil
+	case "divide", "numpad_divide":
+		return 0x6F, false, nil
+	case "numpad_add":
+		return 0x6B, false, nil
+	case "numpad_subtract":
+		return 0x6D, false, nil
+	case "decimal", "numpad_decimal":
+		return 0x6E, false, nil
+	case "numpad0":
+		return 0x60, false, nil
+	case "numpad1":
+		return 0x61, false, nil
+	case "numpad2":
+		return 0x62, false, nil
+	case "numpad3":
+		return 0x63, false, nil
+	case "numpad4":
+		return 0x64, false, nil
+	case "numpad5":
+		return 0x65, false, nil
+	case "numpad6":
+		return 0x66, false, nil
+	case "numpad7":
+		return 0x67, false, nil
+	case "numpad8":
+		return 0x68, false, nil
+	case "numpad9":
+		return 0x69, false, nil
 	case "[", "lbracket":
 		return 0xDB, false, nil
 	case "]", "rbracket":

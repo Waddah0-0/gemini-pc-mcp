@@ -31,13 +31,14 @@ type Config struct {
 
 // UIConfig configures optional desktop overlay, system tray, and smooth mouse animation.
 type UIConfig struct {
-	OverlayEnabled  *bool  `yaml:"overlay_enabled"`
-	OverlayMode     string `yaml:"overlay_mode"` // "gui" (default) or "all"
-	SmoothMouse     *bool  `yaml:"smooth_mouse"`
-	TrayEnabled     *bool  `yaml:"tray_enabled"`
-	BorderColor     string `yaml:"border_color"`
-	BorderThickness int    `yaml:"border_thickness"`
-	IdleHideSec     int    `yaml:"idle_hide_sec"`
+	OverlayEnabled       *bool  `yaml:"overlay_enabled"`
+	OverlayMode          string `yaml:"overlay_mode"` // "gui" (default) or "all"
+	HideOverlayInCapture bool   `yaml:"hide_overlay_in_capture"`
+	SmoothMouse          *bool  `yaml:"smooth_mouse"`
+	TrayEnabled          *bool  `yaml:"tray_enabled"`
+	BorderColor          string `yaml:"border_color"`
+	BorderThickness      int    `yaml:"border_thickness"`
+	IdleHideSec          int    `yaml:"idle_hide_sec"`
 }
 
 // TrayActive returns whether the system tray icon is enabled (defaults false unless --tray or config).
@@ -146,7 +147,7 @@ func DefaultConfig() *Config {
 			OverlayEnabled:  &t,
 			OverlayMode:     "gui",
 			SmoothMouse:     &t,
-			BorderColor:     "#4285F4",
+			BorderColor:     "#1D6BF3",
 			BorderThickness: 10,
 			IdleHideSec:     7,
 		},

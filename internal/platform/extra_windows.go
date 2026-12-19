@@ -141,13 +141,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       if ([double]::IsInfinity($rect.Width) -or [double]::IsInfinity($rect.Height) -or $rect.Width -le 1 -or $rect.Height -le 1) {
         continue
       }
-      $name = [string]$el.Cached.Name
-      $aid = [string]$el.Cached.AutomationId
-      $ctype = $el.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', ''
+      $name = ([string]$el.Cached.Name) -replace '[\x00-\x1F]', ' '
+      $aid = ([string]$el.Cached.AutomationId) -replace '[\x00-\x1F]', ' '
+      $ctype = ($el.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', '') -replace '[\x00-\x1F]', ''
       if ($queryLower -ne "") {
-        $nLow = $name.ToLowerInvariant()
-        $aLow = $aid.ToLowerInvariant()
-        if (-not $nLow.Contains($queryLower) -and -not $aLow.Contains($queryLower)) {
+        $qNorm = ($queryLower -replace '[\u2018\u2019]', "'" -replace '[\u201C\u201D]', '"' -replace '\s+', ' ').Trim()
+        $nLow = ($name.ToLowerInvariant() -replace '[\u2018\u2019]', "'" -replace '[\u201C\u201D]', '"' -replace '\s+', ' ').Trim()
+        $aLow = ($aid.ToLowerInvariant() -replace '[\u2018\u2019]', "'" -replace '[\u201C\u201D]', '"' -replace '\s+', ' ').Trim()
+        if (-not $nLow.Contains($qNorm) -and -not $aLow.Contains($qNorm)) {
           continue
         }
       } elseif (-not $interactiveFlag -and -not $name -and -not $aid) {
@@ -305,11 +306,28 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 	if raw == "" || raw == "[]" {
 		return []UIElement{}, nil
 	}
+	cleanRaw := sanitizeJSONControlChars(raw)
 	var elems []UIElement
-	if err := json.Unmarshal([]byte(raw), &elems); err != nil {
+	if err := json.Unmarshal([]byte(cleanRaw), &elems); err != nil {
 		return nil, fmt.Errorf("parse UIA JSON: %w", err)
 	}
 	return elems, nil
+}
+
+// sanitizeJSONControlChars strips unescaped ASCII control bytes (< 0x20, except whitespace)
+// that accessibility labels occasionally emit into PowerShell's ConvertTo-Json output.
+func sanitizeJSONControlChars(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 && c != '\t' && c != '\n' && c != '\r' {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
 }
 
 // InspectUI inspects the Windows UI Automation accessibility tree for the foreground or target window

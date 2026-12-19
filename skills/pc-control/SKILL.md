@@ -21,9 +21,9 @@ Follow these rules whenever using the `PC Control` MCP connector so tasks finish
 
 ## 3. Prefer accessibility inspection where available
 
-- Use `ui_inspect` with `interactive_only: true` (and `window_handle` or `query` when known) for Windows UI Automation or Linux/X11 AT-SPI controls. On Linux, this requires the desktop's AT-SPI accessibility bus and app bridge; if unavailable, fall back to screenshots and mouse coordinates.
-- Prefer `ui_click` when accessibility inspection is available. Otherwise, use `screen_capture` and `mouse_action` with the returned coordinate mapping.
-- `screen_capture` returns local OCR text, an `image/jpeg` content block, and a temporary-file path in text. OCR needs Tesseract with English data installed; if the client drops image blocks, use `fs_read` with the path. Screenshot files expire after 30 minutes. Use `coord_space: "screenshot"` for mouse coordinates read from the image.
+- Call `ui_inspect` with `interactive_only: true` (and `window_handle` or `query` when you know the target window or button label) for Windows UI Automation or Linux/X11 AT-SPI controls. On Linux, this requires the desktop's AT-SPI accessibility bus and app bridge; if unavailable, fall back to screenshots and mouse coordinates.
+- Prefer `ui_click` (or `{"type": "ui_click", ...}` inside `gui_batch`) over raw `x, y` clicks whenever the element is exposed in the accessibility tree.
+- Fall back to `screen_capture` + `mouse_action` for custom-drawn views (web pages, canvas apps, games, or Electron windows with minimal accessibility trees). Use `coord_space: "screenshot"` or the coordinate mapping returned by `screen_capture` / `screen_info`. If your client omits screenshot pixels and only shows metadata, rely on `ui_inspect`, optional `ocr: true` / `save_temp: true` on `screen_capture`, or `Ctrl+A` / `Ctrl+C` + `clipboard_get` (restoring the previous clipboard afterward) to read page text cleanly.
 - Linux desktop control requires an X11 session; Wayland is not currently supported.
 
 ## 4. Window focus, tiling, and typing hygiene

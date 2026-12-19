@@ -5,8 +5,9 @@ import "time"
 // Options configures the visual screen-edge overlay.
 type Options struct {
 	Enabled         bool
-	BorderColorHex  string        // e.g. "#4285F4"
-	BorderThickness int           // pixels (4 to 32)
+	HideInCapture   bool          // if true, exclude overlay from screen_capture / screen recordings
+	BorderColorHex  string        // e.g. "#1D6BF3"
+	BorderThickness int           // base inset scale in pixels (4 to 32)
 	IdleHideAfter   time.Duration // auto-hide duration after last activity
 }
 

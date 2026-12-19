@@ -23,6 +23,7 @@ var (
 
 	procEnumDisplayMonitors = user32.NewProc("EnumDisplayMonitors")
 	procGetMonitorInfoW     = user32.NewProc("GetMonitorInfoW")
+	procMonitorFromWindow   = user32.NewProc("MonitorFromWindow")
 	procGetSystemMetrics    = user32.NewProc("GetSystemMetrics")
 	procGetDC               = user32.NewProc("GetDC")
 	procReleaseDC           = user32.NewProc("ReleaseDC")
@@ -50,8 +51,9 @@ const (
 	captureBlt         = 0x40000000
 	biRGB              = 0
 	dibRGBColors       = 0
-	monitorInfoPrimary = 1
-	mdtEffectiveDPI    = 0
+	monitorInfoPrimary        = 1
+	monitorDefaultToNearest   = 2
+	mdtEffectiveDPI           = 0
 	pwRenderFull       = 0x00000002
 )
 
@@ -130,6 +132,16 @@ func (b *windowsBackend) ListDisplays(_ context.Context) ([]DisplayInfo, error) 
 	if len(displays) == 0 {
 		return nil, errors.New("no displays found")
 	}
+	// Guarantee primary monitor is always Index 0 regardless of EnumDisplayMonitors order.
+	for i := range displays {
+		if displays[i].Primary && i != 0 {
+			displays[0], displays[i] = displays[i], displays[0]
+			break
+		}
+	}
+	for i := range displays {
+		displays[i].Index = i
+	}
 	b.displays = append([]DisplayInfo(nil), displays...)
 	b.displaysAt = time.Now()
 	return displays, nil
@@ -175,6 +187,34 @@ func (b *windowsBackend) CaptureScreen(ctx context.Context, opts ScreenCaptureOp
 	} else if opts.RegionW > 0 && opts.RegionH > 0 {
 		srcX, srcY, srcW, srcH = opts.RegionX, opts.RegionY, opts.RegionW, opts.RegionH
 		img, err = captureDesktopGDI(srcX, srcY, srcW, srcH)
+	} else if opts.DisplayIndex == -2 {
+		// Monitor containing the active foreground window (fallback to primary monitor 0).
+		captured := false
+		if fg, _, _ := procGetForegroundWindow.Call(); fg != 0 {
+			if hMon, _, _ := procMonitorFromWindow.Call(fg, monitorDefaultToNearest); hMon != 0 {
+				var mi monitorInfoExW
+				mi.Size = uint32(unsafe.Sizeof(mi))
+				if r, _, _ := procGetMonitorInfoW.Call(hMon, uintptr(unsafe.Pointer(&mi))); r != 0 {
+					srcX = int(mi.Monitor.Left)
+					srcY = int(mi.Monitor.Top)
+					srcW = int(mi.Monitor.Right - mi.Monitor.Left)
+					srcH = int(mi.Monitor.Bottom - mi.Monitor.Top)
+					if srcW > 0 && srcH > 0 {
+						img, err = captureDesktopGDI(srcX, srcY, srcW, srcH)
+						captured = true
+					}
+				}
+			}
+		}
+		if !captured {
+			displays, dErr := b.ListDisplays(ctx)
+			if dErr != nil {
+				return nil, dErr
+			}
+			d := displays[0]
+			srcX, srcY, srcW, srcH = d.X, d.Y, d.Width, d.Height
+			img, err = captureDesktopGDI(srcX, srcY, srcW, srcH)
+		}
 	} else if opts.DisplayIndex < 0 {
 		// Full virtual desktop across all monitors.
 		srcX = getSystemMetric(smXVirtualScreen)

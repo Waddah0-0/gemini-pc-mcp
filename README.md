@@ -11,6 +11,7 @@ Control your Windows PC or Linux/X11 desktop from the Gemini web or mobile app, 
 [![CI](https://github.com/Waddah0-0/gemini-pc-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Waddah0-0/gemini-pc-mcp/actions/workflows/ci.yml)
 [![Releases](https://img.shields.io/github/v/release/Waddah0-0/gemini-pc-mcp?color=2563eb)](https://github.com/Waddah0-0/gemini-pc-mcp/releases)
 [![Platforms: Windows and Linux/X11](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%2FX11-0078D4)](#platform-status--contributing)
+[![Gemini PC MCP MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp)
 
 </div>
 
@@ -18,13 +19,19 @@ Control your Windows PC or Linux/X11 desktop from the Gemini web or mobile app, 
 
 Ask Gemini from your browser or phone to open apps, look at your screen, click buttons, type text, read or edit local files, run host shell commands, or check what is slowing down your computer.
 
+### Phone to Windows PC (side-by-side)
+
+https://github.com/user-attachments/assets/adea93e0-8f67-4427-93c3-ae07a679bf89
+
+### Desktop multi-app control and glowing screen border
+
 https://github.com/user-attachments/assets/87447992-0320-424f-8d01-abf7d97dbeda
 
 ## What you can use it for
 
 - **Control your PC from your phone.** Ask Gemini on mobile to grab a file from your Desktop and summarize it, check if a long script or build finished, kill a frozen app, adjust volume or brightness, or lock your screen.
-- **Hands-off multi-app GUI tasks.** Gemini sees your screen, moves and clicks the mouse, and types text or shortcuts. Windows provides native UI Automation and a screen-edge activity overlay; Linux/X11 provides XTEST input, X11 screen/window APIs, and a native glowing-edge overlay.
-- **Quiet background work.** File reads, edits, searches, shell commands, interactive terminal sessions, process checks, and clipboard updates run without moving your mouse or stealing focus.
+- **Hands-off multi-app GUI tasks.** Gemini sees your screen via DPI-aware screenshots, reads native Windows UI Automation or Linux/X11 AT-SPI elements where exposed, glides the mouse smoothly across apps, clicks buttons by name or coordinates, and types Unicode text or shortcuts. While Gemini is using your screen, a click-through soft inset glow wraps your monitor with a minimal top pill showing the current step (visible in screenshots and recordings by default on Windows, or hidden via `ui.hide_overlay_in_capture: true`; also supported on X11).
+- **Quiet background work.** File reads, edits, searches, shell commands, interactive terminal sessions, process checks, and clipboard updates run silently in the background without moving your mouse, stealing focus, or lighting up the screen border.
 - **Everyday PC cleanup and dev tasks.** Sort Downloads, search folders for specific docs, inspect local `.png`/`.jpg` images directly, check why RAM is full, or run `git` and build commands remotely.
 
 ## Example prompts
@@ -181,7 +188,7 @@ Read-only MCP resources: `host://system/summary`, `host://windows/open`, `host:/
 
 ## Configuration and CLI
 
-Run `gemini-pc-mcp init` to generate a config file in your user config directory, or see [config.example.yaml](config.example.yaml) for all options (`ui.overlay_mode: "gui" | "all"`, `ui.border_color`, `ui.smooth_mouse`, `ui.tray_enabled`, path rules, and rate limits). The overlay is available on Windows and X11; the tray is Windows-only.
+Run `gemini-pc-mcp init` to generate a config file in your user config directory, or see [config.example.yaml](config.example.yaml) for all options (`ui.overlay_mode: "gui" | "all"`, `ui.hide_overlay_in_capture`, `ui.border_color`, `ui.smooth_mouse`, `ui.tray_enabled`, path rules, and rate limits). The overlay is available on Windows and X11; the tray is Windows-only.
 
 ```text
 gemini-pc-mcp start    Run the MCP server (--transport, --tunnel, --public-url, --profile, --tray, --no-overlay, --no-smooth-mouse)
