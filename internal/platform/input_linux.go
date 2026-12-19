@@ -404,15 +404,15 @@ func sendX11KeyStroke(conn *xgb.Conn, root xproto.Window, keycode, shift byte, n
 	return releaseX11Keys(conn, root, pressed)
 }
 
-func (b *linuxBackend) typeUnicodeText(ctx context.Context, text string) error {
-	previousText, clipboardErr := b.ClipboardGet(ctx)
-	restoreClipboard := clipboardErr == nil
+func (b *linuxBackend) typeUnicodeText(ctx context.Context, text string) (err error) {
+	// Empty and non-text selections have no text we can restore.
+	if previous, readErr := b.ClipboardGet(ctx); readErr == nil {
+		defer func() {
+			err = errors.Join(err, b.restoreClipboardText(ctx, previous))
+		}()
+	}
 	if err := b.ClipboardSet(ctx, text); err != nil {
-		var restoreErr error
-		if restoreClipboard {
-			restoreErr = b.restoreClipboardText(ctx, previousText)
-		}
-		return errors.Join(fmt.Errorf("set clipboard text for Unicode typing: %w", err), restoreErr)
+		return fmt.Errorf("set clipboard text for Unicode typing: %w", err)
 	}
 	pasteErr := b.sendKeyboardAction(ctx, KeyboardActionRequest{Action: "key_combo", Keys: []string{"ctrl", "v"}})
 	if pasteErr == nil {
@@ -424,11 +424,7 @@ func (b *linuxBackend) typeUnicodeText(ctx context.Context, text string) error {
 			pasteErr = ctx.Err()
 		}
 	}
-	var restoreErr error
-	if restoreClipboard {
-		restoreErr = b.restoreClipboardText(ctx, previousText)
-	}
-	return errors.Join(pasteErr, restoreErr)
+	return pasteErr
 }
 
 func (b *linuxBackend) restoreClipboardText(ctx context.Context, text string) error {

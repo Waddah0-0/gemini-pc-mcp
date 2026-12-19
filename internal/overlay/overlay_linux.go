@@ -18,7 +18,10 @@ import (
 	"github.com/jezek/xgb/xproto"
 )
 
-const linuxGlowFadePixels = 7
+const (
+	linuxPillWidth  = 340
+	linuxPillHeight = 36
+)
 
 type linuxOverlayCommand struct {
 	kind  uint8
@@ -27,10 +30,10 @@ type linuxOverlayCommand struct {
 
 type linuxImageRegion struct {
 	x, y, width, height int
+	pill                bool
 }
 
 type linuxOverlay struct {
-	opts      Options
 	thickness int
 	idleAfter time.Duration
 	baseR     uint8
@@ -40,10 +43,8 @@ type linuxOverlay struct {
 	accentG   uint8
 	accentB   uint8
 
-	mu      sync.RWMutex
-	label   string
-	visible bool
-	phase   float64
+	// Only the event loop accesses the label.
+	label string
 
 	commands  chan linuxOverlayCommand
 	stopCh    chan struct{}
@@ -74,7 +75,6 @@ func New(opts Options) Overlay {
 	}
 	r, g, b := parseLinuxHexColor(opts.BorderColorHex)
 	ov := &linuxOverlay{
-		opts:      opts,
 		thickness: thickness,
 		idleAfter: idle,
 		baseR:     r,
@@ -102,12 +102,6 @@ func (o *linuxOverlay) Pulse(label string) {
 }
 
 func (o *linuxOverlay) Extend(label string) {
-	o.mu.RLock()
-	visible := o.visible
-	o.mu.RUnlock()
-	if !visible {
-		return
-	}
 	if strings.TrimSpace(label) == "" {
 		label = "Gemini is controlling your PC"
 	}
@@ -162,106 +156,126 @@ func (o *linuxOverlay) run() {
 	}()
 
 	_ = configureOverlayWindow(conn, window)
-	setLinuxOverlayShape(conn, window, width, height, o.thickness)
+	if err := xproto.ChangeWindowAttributesChecked(conn, screen.Root, xproto.CwEventMask,
+		[]uint32{xproto.EventMaskStructureNotify}).Check(); err != nil {
+		log.Printf("gemini overlay: watch root geometry: %v", err)
+	}
+	resizes := make(chan xproto.ConfigureNotifyEvent, 1)
+	go watchOverlayEvents(conn, resizes)
+
+	// X11 measures the maximum request size in four-byte units. PutImage
+	// needs six units for its header and one per 32-bit pixel.
+	maxPixels := int(xproto.Setup(conn).MaximumRequestLength) - 6
+	frame := o.newFrame(width, height, depth, maxPixels)
+	if err := setLinuxOverlayShape(conn, window, width, height, o.thickness); err != nil {
+		log.Printf("gemini overlay: shape: %v", err)
+		close(o.readyCh)
+		return
+	}
 	close(o.readyCh)
 
-	var idleTimer *time.Timer
-	var idleCh <-chan time.Time
-	bufferSize := linuxOverlayScratchSize(width, height, o.thickness)
-	pix := make([]byte, bufferSize)
-	scratch := make([]byte, bufferSize)
-	var pulseTicker *time.Ticker
-	var pulseCh <-chan time.Time
-
+	var idle *time.Timer
+	var idleCh, pulseCh <-chan time.Time
+	var pulse *time.Ticker
+	var phase float64
+	hide := func() {
+		if pulse == nil {
+			return
+		}
+		pulse.Stop()
+		idle.Stop()
+		pulse, pulseCh, idleCh = nil, nil, nil
+		xproto.UnmapWindow(conn, window)
+	}
+	defer hide()
 	for {
 		select {
 		case <-o.stopCh:
-			o.hideOverlay(conn, window)
-			if idleTimer != nil {
-				stopAndDrainTimer(idleTimer)
-				idleTimer.Stop()
-			}
-			if pulseTicker != nil {
-				pulseTicker.Stop()
-			}
 			return
+		case size, ok := <-resizes:
+			if !ok {
+				return
+			}
+			if width == int(size.Width) && height == int(size.Height) {
+				continue
+			}
+			width, height = int(size.Width), int(size.Height)
+			if err := xproto.ConfigureWindowChecked(conn, window,
+				xproto.ConfigWindowWidth|xproto.ConfigWindowHeight, []uint32{uint32(width), uint32(height)}).Check(); err != nil {
+				log.Printf("gemini overlay: resize: %v", err)
+				return
+			}
+			if err := setLinuxOverlayShape(conn, window, width, height, o.thickness); err != nil {
+				log.Printf("gemini overlay: resize shape: %v", err)
+				return
+			}
+			frame = o.newFrame(width, height, depth, maxPixels)
+			if pulse != nil {
+				frame.draw(conn, window, gc, 220)
+			}
 		case cmd := <-o.commands:
 			switch cmd.kind {
 			case 1, 2:
-				o.mu.Lock()
-				o.label = cmd.label
-				wasVisible := o.visible
-				o.visible = true
-				o.mu.Unlock()
-				if !wasVisible {
-					pulseTicker = time.NewTicker(60 * time.Millisecond)
-					pulseCh = pulseTicker.C
+				if cmd.kind == 2 && pulse == nil {
+					continue
 				}
-				if !wasVisible {
-					o.renderOverlay(conn, window, gc, depth, width, height, pix, scratch, 220)
-					if err := xproto.MapWindowChecked(conn, window).Check(); err != nil {
-						log.Printf("gemini overlay: map window=%#x gc=%#x: %v", window, gc, err)
-					}
-					conn.Sync()
+				redraw := pulse == nil || cmd.label != o.label
+				if cmd.label != o.label {
+					o.label = cmd.label
+					o.updatePill(frame)
+				}
+				if pulse == nil {
+					xproto.MapWindow(conn, window)
+					pulse = time.NewTicker(60 * time.Millisecond)
+					pulseCh = pulse.C
+				}
+				if redraw {
+					frame.draw(conn, window, gc, 220)
+				}
+				if idle == nil {
+					idle = time.NewTimer(o.idleAfter)
 				} else {
-					o.renderOverlay(conn, window, gc, depth, width, height, pix, scratch, 220)
+					idle.Reset(o.idleAfter)
 				}
-				if idleTimer == nil {
-					idleTimer = time.NewTimer(o.idleAfter)
-				} else {
-					stopAndDrainTimer(idleTimer)
-					idleTimer.Reset(o.idleAfter)
-				}
-				idleCh = idleTimer.C
+				idleCh = idle.C
 			case 3:
-				o.hideOverlay(conn, window)
-				o.mu.Lock()
-				o.visible = false
-				o.mu.Unlock()
-				if pulseTicker != nil {
-					pulseTicker.Stop()
-					pulseTicker = nil
-					pulseCh = nil
-				}
-				if idleTimer != nil {
-					stopAndDrainTimer(idleTimer)
-				}
-				idleCh = nil
+				hide()
 			}
 		case <-pulseCh:
-			o.mu.Lock()
-			visible := o.visible
-			if visible {
-				o.phase += 0.14
-			}
-			o.mu.Unlock()
-			if visible {
-				alpha := byte(195 + 40*math.Sin(o.currentPhase()))
-				o.renderOverlay(conn, window, gc, depth, width, height, pix, scratch, alpha)
-			}
+			phase += 0.14
+			frame.draw(conn, window, gc, byte(195+40*math.Sin(phase)))
 		case <-idleCh:
-			o.hideOverlay(conn, window)
-			o.mu.Lock()
-			o.visible = false
-			o.mu.Unlock()
-			if pulseTicker != nil {
-				pulseTicker.Stop()
-				pulseTicker = nil
-				pulseCh = nil
-			}
-			idleCh = nil
+			hide()
 		}
 	}
 }
 
-func (o *linuxOverlay) currentPhase() float64 {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	return o.phase
-}
-
-func (o *linuxOverlay) hideOverlay(conn *xgb.Conn, window xproto.Window) {
-	_ = xproto.UnmapWindowChecked(conn, window).Check()
+// Drain asynchronous X errors as well as root resize events. WaitForEvent
+// blocks without polling and returns when the connection closes.
+func watchOverlayEvents(conn *xgb.Conn, resizes chan xproto.ConfigureNotifyEvent) {
+	defer close(resizes)
+	for {
+		event, err := conn.WaitForEvent()
+		if err != nil {
+			log.Printf("gemini overlay: X11: %v", err)
+			continue
+		}
+		if event == nil {
+			return
+		}
+		if size, ok := event.(xproto.ConfigureNotifyEvent); ok {
+			select {
+			case resizes <- size:
+			default:
+				// Coalesce resize bursts without blocking X11 error delivery.
+				select {
+				case <-resizes:
+				default:
+				}
+				resizes <- size
+			}
+		}
+	}
 }
 
 func openOverlayX11() (*xgb.Conn, *xproto.ScreenInfo, error) {
@@ -347,7 +361,7 @@ func findOverlayVisual(screen *xproto.ScreenInfo) (byte, xproto.Visualid, bool) 
 			continue
 		}
 		for _, visual := range allowed.Visuals {
-			if visual.Class == 4 {
+			if visual.Class == xproto.VisualClassTrueColor {
 				return 32, visual.VisualId, true
 			}
 		}
@@ -392,30 +406,61 @@ func uint32Bytes(values []uint32) []byte {
 	return data
 }
 
-func stopAndDrainTimer(timer *time.Timer) {
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
+type linuxOverlayImage struct {
+	linuxImageRegion
+	pixels []byte
 }
 
-func (o *linuxOverlay) renderOverlay(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, depth byte, width, height int, pix, scratch []byte, alpha byte) {
-	regions := linuxOverlayImageRegions(width, height, o.thickness)
-	for _, region := range regions {
-		pixels := pix[:region.width*region.height*4]
-		clear(pixels)
-		if region.y == 14 && region.width == 340 && region.height == 36 {
+type linuxOverlayFrame struct {
+	images    []linuxOverlayImage
+	depth     byte
+	maxPixels int
+	scratch   []byte
+}
+
+// Gradients change only on resize. Keep the source pixels for the strips and
+// pill, and reuse a single request-sized buffer for the breathing animation.
+func (o *linuxOverlay) newFrame(width, height int, depth byte, maxPixels int) *linuxOverlayFrame {
+	frame := &linuxOverlayFrame{depth: depth, maxPixels: maxPixels}
+	largest := 0
+	for _, region := range linuxOverlayImageRegions(width, height, o.thickness) {
+		n := region.width * region.height
+		largest = max(largest, n)
+		pixels := make([]byte, n*4)
+		if region.pill {
 			o.paintLinuxStatusPill(pixels, region.width, region.height, 0, 0)
 		} else if depth == 32 {
 			o.paintLinuxEdgeRegion(pixels, width, height, region)
 		} else {
 			o.paintLinuxFallbackEdgeRegion(pixels, width, height, region)
 		}
-		if err := putLinuxImageRegion(conn, window, gc, depth, pixels, region, scratch, alpha); err != nil {
-			log.Printf("gemini overlay: put image region (%d,%d): %v", region.x, region.y, err)
-			return
+		frame.images = append(frame.images, linuxOverlayImage{region, pixels})
+	}
+	frame.scratch = make([]byte, 4*min(largest, maxPixels))
+	return frame
+}
+
+func (o *linuxOverlay) updatePill(frame *linuxOverlayFrame) {
+	for _, img := range frame.images {
+		if img.pill {
+			clear(img.pixels)
+			o.paintLinuxStatusPill(img.pixels, img.width, img.height, 0, 0)
+		}
+	}
+}
+
+func (frame *linuxOverlayFrame) draw(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, alpha byte) {
+	for _, img := range frame.images {
+		tileWidth := min(img.width, frame.maxPixels)
+		tileHeight := frame.maxPixels / tileWidth
+		for y := 0; y < img.height; y += tileHeight {
+			for x := 0; x < img.width; x += tileWidth {
+				tile := linuxImageRegion{x: x, y: y, width: min(tileWidth, img.width-x), height: min(tileHeight, img.height-y)}
+				data := encodeLinuxImageRegion(img.pixels, img.width, tile, frame.depth, alpha, frame.scratch)
+				// XGB copies data into the request before returning.
+				xproto.PutImage(conn, xproto.ImageFormatZPixmap, xproto.Drawable(window), gc,
+					uint16(tile.width), uint16(tile.height), int16(img.x+x), int16(img.y+y), 0, frame.depth, data)
+			}
 		}
 	}
 }
@@ -437,20 +482,11 @@ func linuxOverlayImageRegions(width, height, thickness int) []linuxImageRegion {
 			linuxImageRegion{x: 0, y: glowY, width: glowX, height: height - 2*glowY},
 			linuxImageRegion{x: width - glowX, y: glowY, width: glowX, height: height - 2*glowY})
 	}
-	const pillW, pillH = 340, 36
-	pillX, pillY := (width-pillW)/2, 14
-	if pillX >= 0 && pillY+pillH <= height {
-		regions = append(regions, linuxImageRegion{x: pillX, y: pillY, width: pillW, height: pillH})
+	pillX, pillY := (width-linuxPillWidth)/2, max(14, glowY)
+	if width >= linuxPillWidth && pillY+linuxPillHeight <= height {
+		regions = append(regions, linuxImageRegion{x: pillX, y: pillY, width: linuxPillWidth, height: linuxPillHeight, pill: true})
 	}
 	return regions
-}
-
-func linuxOverlayScratchSize(width, height, thickness int) int {
-	size := 0
-	for _, region := range linuxOverlayImageRegions(width, height, thickness) {
-		size = max(size, region.width*region.height*4)
-	}
-	return size
 }
 
 func setLinuxPixel(pix []byte, width, x, y int, r, g, b, alpha uint8) {
@@ -493,10 +529,6 @@ func (o *linuxOverlay) paintLinuxEdgeRegion(pix []byte, screenWidth, screenHeigh
 	}
 }
 
-func (o *linuxOverlay) paintLinuxFallbackEdges(pix []byte, width, height int) {
-	o.paintLinuxFallbackEdgeRegion(pix, width, height, linuxImageRegion{width: width, height: height})
-}
-
 func (o *linuxOverlay) paintLinuxFallbackEdgeRegion(pix []byte, screenWidth, screenHeight int, region linuxImageRegion) {
 	for y := 0; y < region.height; y++ {
 		for x := 0; x < region.width; x++ {
@@ -508,7 +540,7 @@ func (o *linuxOverlay) paintLinuxFallbackEdgeRegion(pix []byte, screenWidth, scr
 }
 
 func (o *linuxOverlay) paintLinuxStatusPill(pix []byte, width, height, x0, y0 int) {
-	const pillW, pillH = 340, 36
+	const pillW, pillH = linuxPillWidth, linuxPillHeight
 	if x0 < 0 {
 		x0 = 0
 	}
@@ -532,9 +564,7 @@ func (o *linuxOverlay) paintLinuxStatusPill(pix []byte, width, height, x0, y0 in
 	dotX, dotY := x0+14, y0+13
 	linuxDrawFilledCircle(pix, width, height, dotX+5, dotY+5, 5, o.baseR, o.baseG, o.baseB, 255)
 
-	o.mu.RLock()
 	label := o.label
-	o.mu.RUnlock()
 	if strings.TrimSpace(label) == "" {
 		label = "Gemini is controlling your PC"
 	}
@@ -593,7 +623,7 @@ func linuxSetPixel(pix []byte, width, x, y int, r, g, b, alpha uint8) {
 func linuxDrawText(pix []byte, width, height, x, y, maxTextX int, r, g, b uint8, text string) {
 	const glyphW, glyphH = 5, 7
 	cursor := x
-	for _, char := range []rune(text) {
+	for _, char := range text {
 		if char == '\n' {
 			break
 		}
@@ -683,7 +713,7 @@ var linuxBitmapFont = map[rune][7]byte{
 	'.':  {0, 0, 0, 0, 0x0C, 0x0C, 0},
 	':':  {0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0},
 	'\'': {0x0C, 0x0C, 0x04, 0, 0, 0, 0},
-	'·':  {0, 0, 0x04, 0, 0x04, 0, 0},
+	'·':  {0, 0, 0, 0x04, 0, 0, 0},
 }
 
 var linuxBitmapDigits = [10][7]byte{
@@ -717,17 +747,12 @@ func linuxOverlayShapeRectangles(width, height, thickness int) []xproto.Rectangl
 	return rectangles
 }
 
-func setLinuxOverlayShape(conn *xgb.Conn, window xproto.Window, width, height, thickness int) {
+func setLinuxOverlayShape(conn *xgb.Conn, window xproto.Window, width, height, thickness int) error {
 	rectangles := linuxOverlayShapeRectangles(width, height, thickness)
-	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkBounding, 0, window, 0, 0, rectangles).Check()
-	_ = shape.RectanglesChecked(conn, shape.SoSet, shape.SkInput, 0, window, 0, 0, nil).Check()
-}
-
-func putLinuxImageRegion(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, depth byte, source []byte, region linuxImageRegion, scratch []byte, outerAlpha byte) error {
-	localRegion := linuxImageRegion{width: region.width, height: region.height}
-	data := encodeLinuxImageRegion(source, region.width, localRegion, depth, outerAlpha, scratch)
-	return xproto.PutImageChecked(conn, xproto.ImageFormatZPixmap, xproto.Drawable(window),
-		gc, uint16(region.width), uint16(region.height), int16(region.x), int16(region.y), 0, depth, data).Check()
+	if err := shape.RectanglesChecked(conn, shape.SoSet, shape.SkBounding, 0, window, 0, 0, rectangles).Check(); err != nil {
+		return err
+	}
+	return shape.RectanglesChecked(conn, shape.SoSet, shape.SkInput, 0, window, 0, 0, nil).Check()
 }
 
 func encodeLinuxImageRegion(source []byte, width int, region linuxImageRegion, depth byte, outerAlpha byte, scratch []byte) []byte {
@@ -740,12 +765,15 @@ func encodeLinuxImageRegion(source []byte, width int, region linuxImageRegion, d
 			src := srcOffset + x*4
 			dst := dstOffset + x*4
 			r, g, b, a := source[src], source[src+1], source[src+2], source[src+3]
+			// A 24-bit window has no alpha channel. Pulse its brightness instead.
+			gain := outerAlpha
 			if depth == 32 {
 				a = uint8(uint16(a) * uint16(outerAlpha) / 255)
-				r = uint8(uint16(r) * uint16(a) / 255)
-				g = uint8(uint16(g) * uint16(a) / 255)
-				b = uint8(uint16(b) * uint16(a) / 255)
+				gain = a
 			}
+			r = uint8(uint16(r) * uint16(gain) / 255)
+			g = uint8(uint16(g) * uint16(gain) / 255)
+			b = uint8(uint16(b) * uint16(gain) / 255)
 			data[dst], data[dst+1], data[dst+2], data[dst+3] = b, g, r, a
 		}
 	}

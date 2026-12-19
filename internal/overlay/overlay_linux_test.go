@@ -4,8 +4,15 @@ package overlay
 
 import (
 	"math"
+	"os"
 	"testing"
+	"time"
+
+	"github.com/jezek/xgb/shape"
+	"github.com/jezek/xgb/xproto"
 )
+
+const linuxGlowFadePixels = 7
 
 func TestParseLinuxHexColor(t *testing.T) {
 	r, g, b := parseLinuxHexColor("#4285F4")
@@ -105,9 +112,16 @@ func TestLinuxOverlayShapeEdgesAndPill(t *testing.T) {
 func TestLinuxOverlayScratchUsesOnlyDirtyRegions(t *testing.T) {
 	const width, height = 3840, 2160
 	screenBytes := width * height * 4
-	scratchBytes := linuxOverlayScratchSize(width, height, linuxGlowFadePixels)
-	if scratchBytes*100 >= screenBytes {
-		t.Fatalf("scratch size %d bytes is not bounded to dirty regions of a %d-byte screen", scratchBytes, screenBytes)
+	for _, depth := range []byte{24, 32} {
+		o := &linuxOverlay{thickness: linuxGlowFadePixels}
+		frame := o.newFrame(width, height, depth, 65535-6)
+		total := len(frame.scratch)
+		for _, img := range frame.images {
+			total += len(img.pixels)
+		}
+		if len(frame.scratch)*100 >= screenBytes || total*50 >= screenBytes {
+			t.Fatalf("depth %d uses %d bytes including %d scratch bytes for a %d-byte screen", depth, total, len(frame.scratch), screenBytes)
+		}
 	}
 }
 
@@ -145,4 +159,135 @@ func TestLinuxPillRoundRect(t *testing.T) {
 	if linuxPillInsideRoundRect(1, 1, 340, 36, 18) {
 		t.Fatal("corner outside rounded pill should be excluded")
 	}
+}
+
+func TestLinuxOverlayVisual(t *testing.T) {
+	screen := &xproto.ScreenInfo{RootDepth: 24, RootVisual: 1, AllowedDepths: []xproto.DepthInfo{
+		{Depth: 32, Visuals: []xproto.VisualInfo{{VisualId: 2, Class: xproto.VisualClassDirectColor}, {VisualId: 3, Class: xproto.VisualClassTrueColor}}},
+	}}
+	if depth, id, ok := findOverlayVisual(screen); !ok || depth != 32 || id != 3 {
+		t.Fatalf("wrong ARGB visual: depth=%d id=%d argb=%t", depth, id, ok)
+	}
+	screen.AllowedDepths[0].Visuals = screen.AllowedDepths[0].Visuals[:1]
+	if depth, id, ok := findOverlayVisual(screen); ok || depth != 24 || id != 1 {
+		t.Fatalf("wrong root fallback: depth=%d id=%d argb=%t", depth, id, ok)
+	}
+}
+
+func TestLinuxOverlayCloseWithFullQueue(t *testing.T) {
+	o := &linuxOverlay{commands: make(chan linuxOverlayCommand, 1), stopCh: make(chan struct{}), doneCh: make(chan struct{})}
+	o.Pulse("pending")
+	done := make(chan struct{})
+	go func() {
+		o.Close()
+		o.Close()
+		close(done)
+	}()
+	select {
+	case <-o.stopCh:
+	case <-time.After(time.Second):
+		t.Fatal("Close blocked on a full queue")
+	}
+	close(o.doneCh)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("Close did not return")
+	}
+}
+
+func TestLinuxOverlayXvfb(t *testing.T) {
+	if os.Getenv("GEMINI_PC_MCP_TEST_XVFB") != "1" {
+		t.Skip("requires an isolated Xvfb display")
+	}
+	conn, screen, err := openOverlayX11()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	window, gc, depth, _, _, err := createOverlayWindow(conn, screen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if depth != 32 {
+		t.Fatalf("expected 32-bit visual on Xvfb, got %d", depth)
+	}
+	width, height := int(screen.WidthInPixels), int(screen.HeightInPixels)
+	o := &linuxOverlay{thickness: 32, baseR: 66, baseG: 133, baseB: 244, accentR: 66, accentG: 133, accentB: 244}
+	if err := setLinuxOverlayShape(conn, window, width, height, o.thickness); err != nil {
+		t.Fatal(err)
+	}
+	input, err := shape.GetRectangles(conn, window, shape.SkInput).Reply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(input.Rectangles) != 0 {
+		t.Fatalf("overlay captures input: %v", input.Rectangles)
+	}
+	if err := xproto.MapWindowChecked(conn, window).Check(); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise split rows and columns, even on a small virtual screen.
+	frame := o.newFrame(width, height, depth, 4090)
+	frame.draw(conn, window, gc, 128)
+	for _, pt := range [][2]int{{0, 0}, {width - 1, 15}, {width / 2, height - 1}, {0, height / 2}, {width - 1, height / 2}} {
+		reply, err := xproto.GetImage(conn, xproto.ImageFormatZPixmap, xproto.Drawable(window), int16(pt[0]), int16(pt[1]), 1, 1, 0xffffffff).Reply()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(reply.Data) != string([]byte{122, 66, 33, 128}) {
+			t.Fatalf("pixel %v = %v", pt, reply.Data)
+		}
+	}
+}
+
+func TestLinuxOverlayLifecycleXvfb(t *testing.T) {
+	if os.Getenv("GEMINI_PC_MCP_TEST_XVFB") != "1" {
+		t.Skip("requires an isolated Xvfb display")
+	}
+	conn, screen, err := openOverlayX11()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	o := New(Options{Enabled: true, BorderThickness: 9, IdleHideAfter: 500 * time.Millisecond})
+	defer o.Close()
+	tree, err := xproto.QueryTree(conn, screen.Root).Reply()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tree.Children) == 0 {
+		t.Fatal("missing overlay window")
+	}
+	window := tree.Children[len(tree.Children)-1]
+	waitFor := func(state byte, width uint16) {
+		t.Helper()
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			attr, err := xproto.GetWindowAttributes(conn, window).Reply()
+			if err != nil {
+				t.Fatal(err)
+			}
+			geo, err := xproto.GetGeometry(conn, xproto.Drawable(window)).Reply()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if attr.MapState == state && geo.Width == width {
+				return
+			}
+		}
+		t.Fatalf("overlay failed to reach map state %d and width %d", state, width)
+	}
+	o.Pulse("Gemini · Viewing screen")
+	waitFor(xproto.MapStateViewable, screen.WidthInPixels)
+	event := xproto.ConfigureNotifyEvent{Event: screen.Root, Window: screen.Root, Width: 800, Height: 600}
+	if err := xproto.SendEventChecked(conn, false, screen.Root, xproto.EventMaskStructureNotify, string(event.Bytes())).Check(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(xproto.MapStateViewable, 800)
+	o.Hide()
+	o.Extend("stay hidden")
+	waitFor(xproto.MapStateUnmapped, 800)
+	o.Pulse("typing")
+	waitFor(xproto.MapStateViewable, 800)
+	waitFor(xproto.MapStateUnmapped, 800)
 }

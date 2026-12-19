@@ -242,3 +242,55 @@ func TestX11DisplayEnumerationWhenRequested(t *testing.T) {
 			capture.MIMEType, config.Width, config.Height, capture.ImageWidth, capture.ImageHeight)
 	}
 }
+
+func TestLinuxTypingXvfb(t *testing.T) {
+	if os.Getenv("GEMINI_PC_MCP_TEST_XVFB") != "1" {
+		t.Skip("requires an isolated Xvfb display with xclip")
+	}
+	conn, screen, err := openX11()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if err := xproto.ChangeWindowAttributesChecked(conn, screen.Root, xproto.CwEventMask, []uint32{xproto.EventMaskKeyPress}).Check(); err != nil {
+		t.Fatal(err)
+	}
+	b := &linuxBackend{}
+	ctx := t.Context()
+	if err := b.typeASCIIText(ctx, "\r\n\rX\n"); err != nil {
+		t.Fatal(err)
+	}
+	enter, _, err := x11Keycode(conn, 0xff0d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Sync()
+	count := 0
+	for {
+		event, err := conn.PollForEvent()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event == nil {
+			break
+		}
+		if key, ok := event.(xproto.KeyPressEvent); ok && byte(key.Detail) == enter {
+			count++
+		}
+	}
+	if count != 3 {
+		t.Fatalf("got %d Enter presses, want 3", count)
+	}
+	if _, err := b.ClipboardGet(ctx); err == nil {
+		t.Fatal("expected an empty selection on a fresh Xvfb display")
+	}
+	for _, text := range []string{"こんにちは", "مرحبا"} {
+		if err := b.typeUnicodeText(ctx, text); err != nil {
+			t.Fatal(err)
+		}
+		// The first paste has no prior text. The second must restore the first.
+		if got, err := b.ClipboardGet(ctx); err != nil || got != "こんにちは" {
+			t.Fatalf("clipboard after %q = %q, %v", text, got, err)
+		}
+	}
+}

@@ -353,16 +353,12 @@ func atspiElementWithStates(ctx context.Context, conn *dbus.Conn, ref atspiObjec
 		return UIElement{}, false, nil
 	}
 
-	data, err := readATSPIElementData(ctx, conn, ref, query)
-	if err != nil {
+	data, match, err := readATSPIElementData(ctx, conn, ref, query)
+	if err != nil || !match {
 		return UIElement{}, false, err
 	}
 	name := atspiStringProperty(data.properties, "Name")
 	automationID := atspiStringProperty(data.properties, "AccessibleId")
-	if query != "" && !strings.Contains(strings.ToLower(name), query) && !strings.Contains(strings.ToLower(automationID), query) {
-		return UIElement{}, false, nil
-	}
-
 	if !containsString(data.interfaces, atspiComponentInterface) {
 		return UIElement{}, false, nil
 	}
@@ -393,72 +389,42 @@ func atspiElementWithStates(ctx context.Context, conn *dbus.Conn, ref atspiObjec
 	}, true, nil
 }
 
-type atspiElementDataResult struct {
-	properties map[string]dbus.Variant
-	interfaces []string
-	role       string
-	err        error
-}
-
 type atspiElementDetails struct {
 	properties map[string]dbus.Variant
 	interfaces []string
 	role       string
 }
 
-func readATSPIElementData(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, query string) (atspiElementDetails, error) {
+func readATSPIElementData(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, query string) (atspiElementDetails, bool, error) {
 	var data atspiElementDetails
-	if query != "" {
-		properties, err := atspiProperties(ctx, conn, ref)
-		if err != nil {
-			return atspiElementDetails{}, err
-		}
-		data.properties = properties
-		name := strings.ToLower(atspiStringProperty(properties, "Name"))
-		automationID := strings.ToLower(atspiStringProperty(properties, "AccessibleId"))
-		if !strings.Contains(name, query) && !strings.Contains(automationID, query) {
-			return data, nil
-		}
+	var propertiesErr, interfacesErr error
+	var wg sync.WaitGroup
+	readProperties := func() {
+		data.properties, propertiesErr = atspiProperties(ctx, conn, ref)
 	}
-
-	resultCount := 2
-	results := make(chan atspiElementDataResult, resultCount)
-	go func() {
-		interfaces, err := atspiInterfaces(ctx, conn, ref)
-		results <- atspiElementDataResult{interfaces: interfaces, err: err}
-	}()
-	go func() {
-		role, err := atspiRoleName(ctx, conn, ref)
-		results <- atspiElementDataResult{role: role, err: err}
-	}()
 	if query == "" {
-		resultCount++
-		go func() {
-			properties, err := atspiProperties(ctx, conn, ref)
-			results <- atspiElementDataResult{properties: properties, err: err}
-		}()
+		wg.Go(readProperties)
+	} else {
+		// Reject nonmatches before issuing either metadata request.
+		readProperties()
+		if propertiesErr != nil {
+			return data, false, propertiesErr
+		}
+		name := atspiStringProperty(data.properties, "Name")
+		id := atspiStringProperty(data.properties, "AccessibleId")
+		if !strings.Contains(strings.ToLower(name), query) && !strings.Contains(strings.ToLower(id), query) {
+			return data, false, nil
+		}
 	}
 
-	var firstErr error
-	for range resultCount {
-		result := <-results
-		if firstErr == nil && result.err != nil {
-			firstErr = result.err
-		}
-		if result.properties != nil {
-			data.properties = result.properties
-		}
-		if result.interfaces != nil {
-			data.interfaces = result.interfaces
-		}
-		if result.role != "" {
-			data.role = result.role
-		}
-	}
-	if firstErr != nil {
-		return atspiElementDetails{}, firstErr
-	}
-	return data, nil
+	wg.Go(func() {
+		data.interfaces, interfacesErr = atspiInterfaces(ctx, conn, ref)
+	})
+	role, roleErr := atspiRoleName(ctx, conn, ref)
+	wg.Wait()
+	data.role = role
+	err := errors.Join(propertiesErr, interfacesErr, roleErr)
+	return data, err == nil, err
 }
 
 func atspiChildren(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef) ([]atspiObjectRef, error) {

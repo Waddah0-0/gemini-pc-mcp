@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -222,5 +223,60 @@ func TestATSPIWindowFallbackRequiresTitleMatch(t *testing.T) {
 	}
 	if got := atspiWindowScoreValue("Brave", target, &overlappingWindow, true); got <= 0 {
 		t.Fatalf("title-matching app scored %d, want a positive score", got)
+	}
+}
+
+func TestATSPIQuerySkipsMetadataForNonmatches(t *testing.T) {
+	if os.Getenv("DBUS_SESSION_BUS_ADDRESS") == "" {
+		t.Skip("requires a session bus (dbus-run-session)")
+	}
+	conn, err := dbus.ConnectSessionBus()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ref := atspiObjectRef{BusName: conn.Names()[0], Path: "/test"}
+	var properties, interfaces, roles atomic.Int32
+	if err := conn.ExportMethodTable(map[string]any{
+		"GetAll": func(string) (map[string]dbus.Variant, *dbus.Error) {
+			properties.Add(1)
+			return map[string]dbus.Variant{
+				"Name":         dbus.MakeVariant("Save File"),
+				"AccessibleId": dbus.MakeVariant("button42"),
+			}, nil
+		},
+	}, ref.Path, atspiPropertiesInterface); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.ExportMethodTable(map[string]any{
+		"GetInterfaces": func() ([]string, *dbus.Error) {
+			interfaces.Add(1)
+			return []string{atspiComponentInterface}, nil
+		},
+		"GetRoleName": func() (string, *dbus.Error) {
+			roles.Add(1)
+			return "button", nil
+		},
+	}, ref.Path, atspiAccessibleInterface); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	for _, query := range []string{"missing", "save", "42", ""} {
+		data, match, err := readATSPIElementData(ctx, conn, ref, query)
+		want := query != "missing"
+		if err != nil || match != want {
+			t.Fatalf("%q: match=%t err=%v", query, match, err)
+		}
+		var calls int32
+		if want {
+			calls = 1
+			if data.role != "button" || len(data.interfaces) != 1 {
+				t.Fatalf("%q: incomplete metadata: %+v", query, data)
+			}
+		}
+		if p, i, r := properties.Swap(0), interfaces.Swap(0), roles.Swap(0); p != 1 || i != calls || r != calls {
+			t.Fatalf("%q: GetAll=%d GetInterfaces=%d GetRoleName=%d", query, p, i, r)
+		}
 	}
 }
