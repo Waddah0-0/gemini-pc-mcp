@@ -17,25 +17,34 @@ pkg/tools/             Modular MCP tool packs (shell, fs, gui, window, system)
 
 ## Development workflow
 
-Requires Go 1.24+.
+Requires Go 1.27+.
 
 ```powershell
 # Run vet and tests
 go vet ./...
 go test -v ./...
 
-# Build compact binary
+# Build compact Windows binary
 go build -ldflags="-s -w" -o bin\gemini-pc-mcp.exe .\cmd\gemini-pc-mcp
 ```
 
-## Adding macOS or Linux support
+For Linux/X11, build with:
 
-All OS-specific logic lives behind the `Platform` interface in `internal/platform/platform.go`. Right now:
+```sh
+go build -ldflags="-s -w" -o bin/gemini-pc-mcp ./cmd/gemini-pc-mcp
+```
+
+Linux desktop integration requires an active X11 session and the XTEST extension. `xclip` is required for clipboard operations and Unicode typing; notification, media, and brightness integrations use optional desktop commands.
+
+## Platform backends
+
+All OS-specific logic lives behind the `Platform` interface in `internal/platform/platform.go`.
 
 - `windows.go`, `screen_windows.go`, `input_windows.go`, `window_windows.go`, `extra_windows.go` implement Windows natively.
-- `other.go` (`//go:build !windows`) provides minimal fallbacks so the module compiles everywhere.
+- `linux.go`, `screen_linux.go`, `input_linux.go`, and `window_linux.go` implement Linux/X11.
+- `other.go` provides minimal fallbacks for operating systems without a backend.
 
-To port to macOS (`//go:build darwin`) or Linux (`//go:build linux`), split `other.go` into `darwin.go` and `linux.go` (and matching `screen_*.go`, `input_*.go`, `window_*.go` files) implementing `Platform`. No changes to `pkg/tools` or `internal/server` should be needed.
+Linux Wayland control and macOS support are not implemented. Keep OS-specific code behind build tags and preserve the shared `Platform` contract.
 
 ## Adding a new tool
 

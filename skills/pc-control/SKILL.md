@@ -1,11 +1,11 @@
 ---
 name: pc-control
-description: Operating playbook for the gemini-pc-mcp Windows server (PC Control connector). Use whenever controlling the user's Windows PC, reading or editing local files, running shell commands, managing windows, automating desktop apps, or running scheduled PC checkups.
+description: Operating playbook for the gemini-pc-mcp PC Control connector. Use whenever controlling the host computer, reading or editing local files, running shell commands, managing windows, automating desktop apps, or running scheduled PC checkups.
 ---
 
 # PC Control (`gemini-pc-mcp`) playbook
 
-Follow these rules whenever using the `PC Control` MCP connector so tasks finish in fewer turns, stay accurate on real Windows UIs, and avoid wasting model limits.
+Follow these rules whenever using the `PC Control` MCP connector so tasks finish in fewer turns, stay accurate on the host desktop, and avoid wasting model limits.
 
 ## 1. Use silent tools first, GUI only when needed
 
@@ -19,26 +19,27 @@ Follow these rules whenever using the `PC Control` MCP connector so tasks finish
 - **Multiple writes or window actions -> `batch`:** Combine independent writes, edits, or window tiling calls (such as two `window_manage` calls or several `fs_edit` calls) into one `batch` call. Set `stop_on_error: true` when later calls depend on earlier ones. Never nest `batch` or `batch_read`.
 - **Multi-step GUI -> `gui_batch`:** Chain `ui_click`, `ui_wait`, `click`, `type_text`, `key_combo`, `key_press`, and `sleep` into one `gui_batch` call, and set `capture_after: true` to inspect the updated screen in the same turn instead of making a separate `screen_capture` call.
 
-## 3. Prefer Windows UI Automation over blind pixel clicks
+## 3. Prefer accessibility inspection where available
 
-- Call `ui_inspect` with `interactive_only: true` (and `window_handle` or `query` when you know the target window or button label) to get exact control names and coordinates.
-- Prefer `ui_click` (or `{"type": "ui_click", ...}` inside `gui_batch`) over raw `x, y` clicks whenever the element is exposed in the UIA tree.
-- Fall back to `screen_capture` + `mouse_action` for custom-drawn views (web pages, canvas apps, games, or Electron windows with minimal UIA trees). Use the coordinate mapping returned by `screen_capture` / `screen_info`. If your client omits screenshot pixels and only shows metadata, rely on `ui_inspect` plus `Ctrl+A` / `Ctrl+C` + `clipboard_get` (restoring the previous clipboard afterward) to read page text cleanly.
+- Call `ui_inspect` with `interactive_only: true` (and `window_handle` or `query` when you know the target window or button label) for Windows UI Automation or Linux/X11 AT-SPI controls. On Linux, this requires the desktop's AT-SPI accessibility bus and app bridge; if unavailable, fall back to screenshots and mouse coordinates.
+- Prefer `ui_click` (or `{"type": "ui_click", ...}` inside `gui_batch`) over raw `x, y` clicks whenever the element is exposed in the accessibility tree.
+- Fall back to `screen_capture` + `mouse_action` for custom-drawn views (web pages, canvas apps, games, or Electron windows with minimal accessibility trees). Use `coord_space: "screenshot"` or the coordinate mapping returned by `screen_capture` / `screen_info`. If your client omits screenshot pixels and only shows metadata, rely on `ui_inspect`, optional `ocr: true` / `save_temp: true` on `screen_capture`, or `Ctrl+A` / `Ctrl+C` + `clipboard_get` (restoring the previous clipboard afterward) to read page text cleanly.
+- Linux desktop control requires an X11 session; Wayland is not currently supported.
 
 ## 4. Window focus, tiling, and typing hygiene
 
 - Always focus the target window (`window_manage` with `action: "focus"`) before sending keyboard input so keystrokes never land in the Gemini app window.
-- When tiling two apps side-by-side, read the monitor dimensions from `screen_info` (subtract about 48 px for the taskbar), then `move_resize` the left window (`x: 0, y: 0, width: W/2, height: H-48`) and right window (`x: W/2, y: 0, width: W/2, height: H-48`).
+- When tiling two apps side-by-side, read monitor bounds from `screen_info`, account for the desktop panel/work area, then `move_resize` the windows. Do not assume every desktop has a 48 px taskbar or that monitor coordinates start at `(0,0)`.
 - For large text blocks, prefer `fs_write` / `fs_edit` on the file directly, or `clipboard_set` followed by `Ctrl+V` when pasting into a GUI editor.
 
 ## 5. Interactive shells, phone control, and scheduled tasks
 
 - Use `shell_exec` for short one-shot commands. Use `shell_session_start`, `shell_session_send`, and `shell_session_close` for persistent terminal state, interactive prompts, or dev servers.
 - When running from mobile or inside a scheduled Gemini task (for example checking a build, inspecting an Antigravity or IDE session, or resuming work after a limit reset), start with silent checks (`window_list`, `process_list`, `fs_read`, `shell_exec`) before taking screenshots or moving the mouse.
-- Call `notify` with a brief summary at the end of long or scheduled tasks. `notify` also hides the glowing screen-edge border right away.
+- Call `notify` with a brief summary at the end of long or scheduled tasks.
 
 ## 6. Safety and verification
 
-- Keep deletes reversible: `fs_manage` sends deleted files to the Windows Recycle Bin by default. Never pass `permanent: true` unless the user explicitly asks for permanent deletion.
+- Keep deletes reversible: `fs_manage` uses the Windows Recycle Bin or Linux desktop Trash by default where supported. Never request permanent deletion unless the user explicitly asks for it.
 - Do not run destructive shell commands, kill system processes, or trigger `system_power` (`sleep` / `lock`) unless the user asked for it.
 - Verify the result (command output, `capture_after: true`, or reading back the modified lines) before reporting completion. State exact file paths, values, or errors plainly.

@@ -7,16 +7,16 @@ Exposing full shell, file, and GUI control of your personal computer over an HTT
 1. **Loopback-only binding.** The HTTP server binds to `127.0.0.1` by default and never listens on `0.0.0.0` unless you explicitly change `server.host`.
 2. **OAuth 2.1 on `/mcp`.** Every request to `/mcp` without a valid bearer token gets `401 Unauthorized`. Tokens are opaque 256-bit random values stored only as SHA-256 hashes, bound to the server's RFC 8707 resource URL, with short 15-minute access token lifetimes and single-use rotating refresh tokens.
 3. **Pairing PIN / passphrase gate.** Even if someone finds your tunnel URL and registers an OAuth client via RFC 7591, they cannot complete `/oauth/authorize` without the 6-digit pairing PIN printed in your terminal (or your configured passphrase). Verification uses constant-time comparison, adds a 500 ms delay on failure, and invalidates the pending auth request after 5 wrong guesses.
-4. **Encrypted token storage.** On Windows, `%LOCALAPPDATA%\gemini-pc-mcp\oauth_state.dat` is encrypted with Windows DPAPI (`CryptProtectData`), bound to your Windows user account.
+4. **Protected OAuth state.** On Windows, the OAuth state file is encrypted with Windows DPAPI (`CryptProtectData`), bound to your Windows user account. On Linux, it is stored unencrypted in the user config directory with owner-only file and directory permissions.
 5. **DNS-rebinding protection.** `/mcp` enforces a strict `Host` header allowlist permitting only loopback hosts (`127.0.0.1`, `localhost`, `::1`) and the exact hostname of your active tunnel (`public_url`).
 6. **Loopback-only admin UI.** `/ui`, `/api/status`, `/api/pause`, and `/api/revoke` reject any request that carries proxy headers (`X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`, `CF-Connecting-IP`) or comes from a non-loopback address or `Host` header.
-7. **Kill-switch and audit trail.** You can pause all tool execution instantly from `http://127.0.0.1:8765/ui`, revoke every client and token with `gemini-pc-mcp revoke`, or kill the process with `Ctrl+C`. Every call is written to `%LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl`.
+7. **Kill-switch and audit trail.** You can pause all tool execution instantly from `http://127.0.0.1:8765/ui`, revoke every client and token with `gemini-pc-mcp revoke`, or kill the process with `Ctrl+C`. Every call is written to the application's user data directory with owner-only file permissions.
 
 ## What this does not protect against
 
 - **Prompt injection.** If you ask an AI model to read an untrusted webpage, email, or document that contains hidden instructions, the model itself could decide to call `shell_exec` or `fs_write` using your legitimate OAuth token. Keep Gemini's per-tool confirmation prompts enabled for destructive tools unless you understand that trade-off, or switch to `--profile balanced` or `--profile readonly`.
 - **Compromise of your cloud AI account.** Anyone with access to your signed-in Gemini account can invoke your connected app while the daemon is running. Stop `gemini-pc-mcp` when you are not using it, or toggle **Pause Remote Access** in the local dashboard.
-- **Physical or local malware on your PC.** Anything running as your Windows user already has the same permissions as `gemini-pc-mcp`.
+- **Physical or local malware on your PC.** Anything running as your user already has the same permissions as `gemini-pc-mcp`.
 
 ## Hardening checklist
 

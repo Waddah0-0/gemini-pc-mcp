@@ -115,7 +115,7 @@ func registerNotify(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "notify",
 		Title:       "Send Desktop Notification",
-		Description: "Display a native Windows toast notification on the host computer.",
+		Description: "Display a native desktop notification on the host computer where supported.",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Send Desktop Notification",
 			ReadOnlyHint:    false,
@@ -160,7 +160,7 @@ func registerMediaControl(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 type systemPowerInput struct {
-	Action     string `json:"action" jsonschema:"Action: lock (lock Windows screen), sleep (put PC to sleep), or brightness (set laptop display brightness)"`
+	Action     string `json:"action" jsonschema:"Action: lock the session, sleep the computer, or set display brightness where supported"`
 	Brightness int    `json:"brightness,omitempty" jsonschema:"Display brightness percentage 0-100 (required when action=brightness)"`
 }
 
@@ -173,7 +173,7 @@ func registerSystemPower(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "system_power",
 		Title:       "Control PC Power & Brightness",
-		Description: "Lock the Windows screen, put the PC to sleep, or set laptop display brightness (0-100%).",
+		Description: "Lock the desktop session, put the computer to sleep, or set display brightness where supported (0-100%).",
 		Annotations: &mcp.ToolAnnotations{
 			Title:           "Control PC Power & Brightness",
 			ReadOnlyHint:    false,

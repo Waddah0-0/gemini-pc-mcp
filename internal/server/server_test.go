@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -96,7 +97,7 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 		t.Fatalf("expected >= 24 Phase 1+2 tools, got %d", len(listRes.Tools))
 	}
 
-	// Test screen_info & screen_capture (native Windows GDI JPEG).
+	// Test screen_info and the default screen_capture image plus coordinate metadata.
 	dispRes, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "screen_info",
 		Arguments: map[string]any{},
@@ -112,8 +113,30 @@ func TestMCPToolsAndLoopbackIsolation(t *testing.T) {
 	if err != nil || capRes.IsError {
 		t.Fatalf("screen_capture failed: err=%v res=%+v", err, capRes)
 	}
-	if len(capRes.Content) < 2 {
-		t.Fatalf("expected ImageContent + TextContent from screen_capture, got %d items", len(capRes.Content))
+	if len(capRes.Content) != 2 {
+		t.Fatalf("expected an ImageContent and metadata from screen_capture, got %d items", len(capRes.Content))
+	}
+	if image, ok := capRes.Content[0].(*mcp.ImageContent); !ok || image.MIMEType != "image/jpeg" || len(image.Data) == 0 {
+		t.Fatalf("expected a non-empty image/jpeg result, got %#v", capRes.Content[0])
+	}
+	metadataContent, ok := capRes.Content[1].(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("expected JSON metadata from screen_capture, got %#v", capRes.Content[1])
+	}
+	var captureMetadata map[string]any
+	if err := json.Unmarshal([]byte(metadataContent.Text), &captureMetadata); err != nil {
+		t.Fatalf("decode screenshot metadata: %v", err)
+	}
+	for _, field := range []string{"image_width", "image_height", "origin_x", "origin_y", "source_width", "source_height", "scale_x", "scale_y"} {
+		if _, ok := captureMetadata[field]; !ok {
+			t.Errorf("screen_capture metadata is missing %q: %#v", field, captureMetadata)
+		}
+	}
+	if _, ok := captureMetadata["screenshot_path"]; ok {
+		t.Fatalf("default screen_capture unexpectedly saved a temporary file: %#v", captureMetadata)
+	}
+	if _, ok := captureMetadata["ocr_text"]; ok {
+		t.Fatalf("default screen_capture unexpectedly ran OCR: %#v", captureMetadata)
 	}
 
 	// Test window_list.
@@ -668,9 +691,13 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 			Arguments: map[string]any{"session_id": pollID},
 		})
 	}()
+	delayedCommand := "ping -n 2 127.0.0.1 >nul & echo poll-ready"
+	if runtime.GOOS != "windows" {
+		delayedCommand = "sleep 1; echo poll-ready"
+	}
 	if res, err := session.CallTool(ctx, &mcp.CallToolParams{
 		Name:      "shell_session_send",
-		Arguments: map[string]any{"session_id": pollID, "input": "ping -n 2 127.0.0.1 >nul & echo poll-ready", "wait_ms": 50},
+		Arguments: map[string]any{"session_id": pollID, "input": delayedCommand, "wait_ms": 50},
 	}); err != nil || res.IsError {
 		t.Fatalf("shell_session_send delayed command failed: err=%v res=%+v", err, res)
 	}

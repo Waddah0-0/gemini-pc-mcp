@@ -70,7 +70,7 @@ Usage:
 Commands:
   start      Start the MCP server (Streamable HTTP + OAuth 2.1, or local stdio)
   init       Generate a default config.yaml file
-  doctor     Run diagnostics (OS, DPI, PowerShell, tunnels, config)
+  doctor     Run diagnostics (OS, desktop session, shell, tunnels, config)
   revoke     Revoke all paired OAuth clients and active tokens
   version    Print version information
 
@@ -95,7 +95,7 @@ func cmdStart(args []string) error {
 	passphrase := fs.String("passphrase", "", "Optional consent passphrase (overrides random Pairing PIN)")
 	noOverlay := fs.Bool("no-overlay", false, "Disable the glowing screen-edge overlay while Gemini controls your PC")
 	noSmoothMouse := fs.Bool("no-smooth-mouse", false, "Disable smooth eased mouse animation (teleport cursor instantly)")
-	enableTray := fs.Bool("tray", false, "Show a Windows system tray icon with Pause/Dashboard/Copy/Quit controls")
+	enableTray := fs.Bool("tray", false, "Show system tray controls when supported by the platform")
 	_ = fs.Parse(args)
 
 	cfg, err := config.Load(*cfgPath)
@@ -323,7 +323,7 @@ func printBanner(cfg *config.Config, listenAddr string, authSrv *auth.Server) {
 
 func cmdInit(args []string) error {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
-	output := fs.String("output", "", "Output config path (default: %LOCALAPPDATA%\\gemini-pc-mcp\\config.yaml)")
+	output := fs.String("output", "", "Output config path (default: per-user application config directory)")
 	force := fs.Bool("force", false, "Overwrite existing config file")
 	_ = fs.Parse(args)
 
@@ -357,7 +357,18 @@ func cmdDoctor(args []string) error {
 
 	plat := platform.New()
 	if err := plat.InitDPI(); err != nil {
-		fmt.Printf("[WARN] DPI awareness: %v\n", err)
+		if runtime.GOOS == "linux" {
+			fmt.Printf("[WARN] X11 desktop session: %v\n", err)
+		} else {
+			fmt.Printf("[WARN] DPI awareness: %v\n", err)
+		}
+	} else if runtime.GOOS == "linux" {
+		displays, err := plat.ListDisplays(context.Background())
+		if err != nil {
+			fmt.Printf("[WARN] X11 displays: %v\n", err)
+		} else {
+			fmt.Printf("[OK]   X11 desktop session (%d display(s))\n", len(displays))
+		}
 	} else {
 		fmt.Println("[OK]   DPI awareness initialized")
 	}
@@ -375,7 +386,11 @@ func cmdDoctor(args []string) error {
 		fmt.Println("[OK]   Clipboard accessible")
 	}
 
-	for _, shellBin := range []string{"pwsh", "powershell.exe", "cmd.exe"} {
+	shellBins := []string{"pwsh", "powershell.exe", "cmd.exe"}
+	if runtime.GOOS == "linux" {
+		shellBins = []string{"sh", "bash", "zsh", "pwsh"}
+	}
+	for _, shellBin := range shellBins {
 		if p, err := exec.LookPath(shellBin); err == nil {
 			fmt.Printf("[OK]   Shell available: %s (%s)\n", shellBin, p)
 		}

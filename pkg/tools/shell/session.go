@@ -234,7 +234,11 @@ func registerSessionSend(srv *mcp.Server, deps tools.Dependencies, mgr *sessionM
 				appendNL = *in.AppendNewline
 			}
 			if appendNL && !strings.HasSuffix(payload, "\n") {
-				payload += "\r\n"
+				if runtime.GOOS == "windows" {
+					payload += "\r\n"
+				} else {
+					payload += "\n"
+				}
 			}
 			if _, err := io.WriteString(sess.stdin, payload); err != nil {
 				return sessionSendOutput{}, fmt.Errorf("write to session stdin: %w", err)
