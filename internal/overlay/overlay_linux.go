@@ -160,12 +160,17 @@ func (o *linuxOverlay) run() {
 		[]uint32{xproto.EventMaskStructureNotify}).Check(); err != nil {
 		log.Printf("gemini overlay: watch root geometry: %v", err)
 	}
-	resizes := make(chan xproto.ConfigureNotifyEvent, 1)
-	go watchOverlayEvents(conn, resizes)
-
 	// X11 measures the maximum request size in four-byte units. PutImage
 	// needs six units for its header and one per 32-bit pixel.
 	maxPixels := int(xproto.Setup(conn).MaximumRequestLength) - 6
+	if maxPixels <= 0 {
+		log.Printf("gemini overlay: X11 request limit too small for a single PutImage pixel")
+		close(o.readyCh)
+		return
+	}
+
+	resizes := make(chan xproto.ConfigureNotifyEvent, 1)
+	go watchOverlayEvents(conn, screen.Root, resizes)
 	frame := o.newFrame(width, height, depth, maxPixels)
 	if err := setLinuxOverlayShape(conn, window, width, height, o.thickness); err != nil {
 		log.Printf("gemini overlay: shape: %v", err)
@@ -252,7 +257,7 @@ func (o *linuxOverlay) run() {
 
 // Drain asynchronous X errors as well as root resize events. WaitForEvent
 // blocks without polling and returns when the connection closes.
-func watchOverlayEvents(conn *xgb.Conn, resizes chan xproto.ConfigureNotifyEvent) {
+func watchOverlayEvents(conn *xgb.Conn, root xproto.Window, resizes chan xproto.ConfigureNotifyEvent) {
 	defer close(resizes)
 	for {
 		event, err := conn.WaitForEvent()
@@ -263,7 +268,7 @@ func watchOverlayEvents(conn *xgb.Conn, resizes chan xproto.ConfigureNotifyEvent
 		if event == nil {
 			return
 		}
-		if size, ok := event.(xproto.ConfigureNotifyEvent); ok {
+		if size, ok := event.(xproto.ConfigureNotifyEvent); ok && size.Window == root {
 			select {
 			case resizes <- size:
 			default:

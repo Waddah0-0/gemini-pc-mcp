@@ -289,5 +289,10 @@ func TestLinuxOverlayLifecycleXvfb(t *testing.T) {
 	waitFor(xproto.MapStateUnmapped, 800)
 	o.Pulse("typing")
 	waitFor(xproto.MapStateViewable, 800)
+	// A notification delivered to the root may describe a different window.
+	event.Window, event.Width = window, 640
+	if err := xproto.SendEventChecked(conn, false, screen.Root, xproto.EventMaskStructureNotify, string(event.Bytes())).Check(); err != nil {
+		t.Fatal(err)
+	}
 	waitFor(xproto.MapStateUnmapped, 800)
 }

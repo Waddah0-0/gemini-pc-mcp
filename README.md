@@ -114,7 +114,7 @@ Linux GUI control requires an active X11 session and the XTEST extension. Instal
 
 On X11, the activity overlay uses an override-redirect, click-through SHAPE window and a 32-bit ARGB visual when available. It matches the Windows blue-to-violet edge, breathing timing, 340x36 status pill, and 4-32 px thickness configuration. A compositorless or 24-bit display falls back to a solid SHAPE border. X11 has no equivalent to Windows `WDA_EXCLUDEFROMCAPTURE`; root/window screen capture may therefore include the overlay on some capture paths. Wayland sessions gracefully fall back to no overlay.
 
-Screen captures also include local OCR text when Tesseract OCR and English language data are installed and `tesseract` is on `PATH`. On Debian/Ubuntu, install them with `sudo apt install tesseract-ocr tesseract-ocr-eng`. On Windows, install Tesseract OCR with English data and make `tesseract.exe` available on `PATH`. OCR is performed locally; if the executable or language data is unavailable, the screenshot still returns and reports the OCR error.
+`screen_capture` skips OCR by default. Set `ocr: true` to include text recognized locally by Tesseract. On Debian/Ubuntu, install Tesseract and English language data with `sudo apt install tesseract-ocr tesseract-ocr-eng`. On Windows, install Tesseract OCR with English data and make `tesseract.exe` available on `PATH`. If OCR fails, the tool still returns the screenshot and reports the error in `ocr_error`.
 
 ### 2. Start with an HTTPS tunnel
 
@@ -176,7 +176,7 @@ More local client configs in [docs/local-clients.md](docs/local-clients.md).
 
 | Category | Tools | What they do |
 |---|---|---|
-| Screen & UI | `screen_info`, `screen_capture`, `ui_inspect`, `ui_click` | Monitor bounds, JPEG image screenshots with local OCR text, Windows UI Automation or Linux/X11 AT-SPI inspection, and semantic click by element name |
+| Screen & UI | `screen_info`, `screen_capture`, `ui_inspect`, `ui_click` | Monitor bounds, JPEG screenshots with optional local OCR (`ocr: true`), Windows UI Automation or Linux/X11 AT-SPI inspection, and semantic click by element name |
 | Mouse & Keyboard | `mouse_action`, `keyboard_action`, `gui_batch` | Smooth eased mouse movement/clicks/drag/scroll, Unicode typing and hotkeys, plus multi-step `gui_batch` sequences (`ui_click`, `ui_wait`, and optional `capture_after: true`) |
 | Automation | `batch_read`, `batch` | Run multiple read-only calls (`batch_read`, no approval prompt) or mixed/write calls (`batch`) in one request, cutting model roundtrips, quota use, and latency |
 | Windows & Apps | `window_list`, `window_manage`, `app_launch` | List visible windows, focus/resize/minimize/maximize/close windows, and launch apps, files, or URLs |
