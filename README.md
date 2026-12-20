@@ -1,23 +1,27 @@
 <div align="center">
 
-<img src="docs/assets/icon.svg" width="72" height="72" alt="gemini-pc-mcp icon" />
+<img src="site/assets/beacon.svg" width="84" height="84" alt="Gemini PC MCP lighthouse" />
 
-# gemini-pc-mcp
+# Gemini PC MCP
 
-Control your Windows PC or Linux/X11 desktop from the Gemini web or mobile app, or from any local MCP client.
+**Control your Windows or Linux/X11 PC from Gemini on your phone or in a browser.**
+
+[Get started](#how-to-use-it-gemini-web-and-mobile) · [Local clients](docs/local-clients.md) · [Tools](#tools-included-30-tools--3-resources) · [Security](#is-it-secure-where-does-your-data-go)
 
 [![Go 1.27+](https://img.shields.io/badge/go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![CI](https://github.com/Waddah0-0/gemini-pc-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Waddah0-0/gemini-pc-mcp/actions/workflows/ci.yml)
 [![Releases](https://img.shields.io/github/v/release/Waddah0-0/gemini-pc-mcp?color=2563eb)](https://github.com/Waddah0-0/gemini-pc-mcp/releases)
 [![Platforms: Windows and Linux/X11](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%2FX11-0078D4)](#platform-status--contributing)
-[![Gemini PC MCP MCP server - quality and maintenance score on Glama](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp)
+[![Gemini PC MCP on Glama](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp)
 
 </div>
 
-`gemini-pc-mcp` is a Go binary that turns your computer into a connected MCP app for Gemini. No Python, no Node, no Docker, and no third-party relay server. Linux desktop control currently targets X11; see the platform limitations below.
+Gemini PC MCP runs on your PC as a single Go executable. Ask Gemini to open an app, edit a file, run a terminal command or check why your computer is slow. Local MCP clients can also connect over stdio.
 
-Ask Gemini from your browser or phone to open apps, look at your screen, click buttons, type text, read or edit local files, run host shell commands, or check what is slowing down your computer.
+## See it in action
+
+[Watch Gemini write a brief, paint *Midnight Lighthouse* and set it as the Windows wallpaper](site/media/self-promo.mp4).
 
 ### Phone to Windows PC (side-by-side)
 
@@ -30,13 +34,13 @@ https://github.com/user-attachments/assets/87447992-0320-424f-8d01-abf7d97dbeda
 ## What you can use it for
 
 - **Control your PC from your phone.** Ask Gemini on mobile to grab a file from your Desktop and summarize it, check if a long script or build finished, kill a frozen app, adjust volume or brightness, or lock your screen.
-- **Hands-off multi-app GUI tasks.** Gemini sees your screen via DPI-aware screenshots, reads native Windows UI Automation or Linux/X11 AT-SPI elements where exposed, glides the mouse smoothly across apps, clicks buttons by name or coordinates, and types Unicode text or shortcuts. While Gemini is using your screen, a click-through soft inset glow wraps your monitor with a minimal top pill showing the current step (visible in screenshots and recordings by default on Windows, or hidden via `ui.hide_overlay_in_capture: true`; also supported on X11).
-- **Quiet background work.** File reads, edits, searches, shell commands, interactive terminal sessions, process checks, and clipboard updates run silently in the background without moving your mouse, stealing focus, or lighting up the screen border.
+- **Work across desktop apps.** Gemini can take screenshots, click controls by name or coordinates, type text and press shortcuts. It uses Windows UI Automation or Linux AT-SPI when apps expose accessible controls. A click-through border shows when Gemini is using the desktop.
+- **Work in the background.** Search files, edit code, check processes or use a persistent shell without moving the pointer or changing the active window.
 - **Everyday PC cleanup and dev tasks.** Sort Downloads, search folders for specific docs, inspect local `.png`/`.jpg` images directly, check why RAM is full, or run `git` and build commands remotely.
 
 ## Example prompts
 
-Works best in **Gemini Task mode** for long, multi-step computer-use workflows (Task mode gives Gemini a larger step budget and better planning across multiple apps).
+For longer workflows, try Gemini Task mode if it’s available on your account.
 
 <p align="center">
   <img src="docs/assets/demo-gemini.png" width="760" alt="Gemini controlling Calculator, Chrome, and Notepad on Windows via gemini-pc-mcp" />
@@ -76,25 +80,28 @@ Recycle Bin, and lock my screen when you finish
 
 ## Is it secure? Where does your data go?
 
-> [!NOTE]
-> **Not against Gemini ToS.** `gemini-pc-mcp` connects through Google's official **Settings -> Connectors -> + Custom** MCP feature over standard Streamable HTTP and OAuth 2.1. It does not scrape browser cookies, reverse-engineer private Gemini APIs, spoof clients, or bypass usage limits. As with any tool, you are still responsible for what you ask Gemini to do on your machine or on third-party sites.
+> [!WARNING]
+> Treat this as remote access to your computer. **The default profile is `full`.** A connected client can request screenshots, read files and run commands with your user permissions. Anyone with access to your signed-in Gemini account may be able to use the connection.
 
-Yes, if you treat it like any remote admin tool on your own machine. Here is what actually happens under the hood:
+- **What leaves your PC.** Gemini receives the tool results it requests. Screenshots can include API keys, private messages and unrelated windows. Hide sensitive content first. Request a specific window or region when possible. If Windows cannot capture a window directly, the fallback captures its desktop rectangle, which may include other apps.
+- **Network and storage.** The project operates no relay and collects no telemetry. Your tunnel provider carries remote traffic. The server records calls in a local audit log.
+- **Pairing.** The HTTP server listens on `127.0.0.1:8765` by default. OAuth 2.1 pairing uses a six-digit PIN or configured passphrase. The server stores token hashes. Windows encrypts OAuth state with DPAPI. Linux restricts access to the owner but stores the state unencrypted.
+- **Permissions.** Start with `--profile readonly` for inspection. Read-only tools can still disclose sensitive data. Use `policy.disabled_tools` and path rules in [your configuration](config.example.yaml) to limit access. File deletes use the platform trash by default where supported.
+- **Approvals.** Keep confirmations enabled for destructive actions. Hidden instructions in untrusted files or websites could trigger commands if you grant persistent approval. Approving `batch` covers every step inside it. Prefer one-time approval. The separate `batch_read` tool rejects writes and shell commands.
 
-- **No middleman server and no telemetry.** Traffic goes directly from your PC through the HTTPS tunnel you choose (Tailscale Funnel, ngrok, Cloudflare Tunnel, or your own proxy) straight to your own Gemini account. This project runs zero servers, collects zero analytics, and requires zero sign-ups. The entire codebase is open-source Go that you can audit and compile yourself.
-- **Locked behind OAuth 2.1 and a local pairing PIN.** The server binds only to `127.0.0.1:8765`. Even if someone discovers your public tunnel URL, they cannot pair without entering the 6-digit PIN printed in your terminal (or your own passphrase in `config.yaml`). Tokens are stored as SHA-256 hashes. OAuth state is DPAPI-encrypted on Windows; on Linux it is protected by user-only file permissions, not encrypted at rest.
-- **Local-only kill-switch and tray icon.** Run with `--tray` to get a green/red icon in your Windows taskbar (right-click to pause remote access, open the local dashboard, copy your URL/PIN, or quit). The local dashboard at `http://127.0.0.1:8765/ui` rejects any request coming through a tunnel with `403`.
-- **Approval prompts, profiles, and reversible deletes.** Read-only tools run right away, while shell, write, and input tools trigger Gemini's native "Allow once / Always allow" prompt. You can switch to `--profile balanced` or `--profile readonly`, restrict folders with `allowed_paths`/`denied_paths`, and deletes go to the platform trash by default where supported. Every call is logged locally in the application's user data directory.
-
-Honest limits: if you run `--profile full` and click "Always allow" on `shell_exec`, an untrusted webpage or document with prompt injection could trick the model into running commands. Keep confirmations enabled for destructive tools or use `--profile balanced` / `readonly` when browsing untrusted content. Read-only batches use `batch_read` (which runs without prompts and rejects write/exec tools), while write/mixed batches use `batch`. Approving `batch` covers every tool call inside it, and choosing "Always allow" for `batch` skips future prompts for those subcalls too, so prefer "Allow once" for `batch` when you rely on per-action prompts and use `--profile readonly` for untrusted content. Full threat model in [docs/security.md](docs/security.md).
+To stop remote work, pause access in the [local dashboard](http://127.0.0.1:8765/ui) or the Windows tray, or stop the server with `Ctrl+C`. Run `gemini-pc-mcp revoke` to revoke all paired clients and tokens. See the [threat model](docs/security.md).
 
 ## How to use it (Gemini web and mobile)
 
 ### 1. Download or build
 
-Download the binary for your platform from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases), or build from source with Go 1.27+.
+**Windows 10 or 11.** Download and extract the x64 (`amd64`) or ARM64 ZIP from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases). Run it in your signed-in desktop session. The commands below assume the executable is in `bin`. If you’re already in the extracted folder, use `.\gemini-pc-mcp.exe` instead.
 
-Windows:
+**Linux/X11.** Build from source for desktop control. The v0.2.3 Linux archives predate the X11 backend. Wayland desktop control and the Linux tray are unsupported.
+
+To build either version, install Git and Go 1.27+.
+
+**Windows (PowerShell)**
 
 ```powershell
 git clone https://github.com/Waddah0-0/gemini-pc-mcp.git
@@ -102,23 +109,33 @@ cd gemini-pc-mcp
 go build -ldflags="-s -w" -o bin\gemini-pc-mcp.exe .\cmd\gemini-pc-mcp
 ```
 
-Linux/X11:
+**Linux/X11 (shell)**
 
 ```sh
 git clone https://github.com/Waddah0-0/gemini-pc-mcp.git
 cd gemini-pc-mcp
-go build -ldflags="-s -w" -o bin/gemini-pc-mcp ./cmd/gemini-pc-mcp
+CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/gemini-pc-mcp ./cmd/gemini-pc-mcp
+./bin/gemini-pc-mcp doctor
 ```
 
-Linux GUI control requires an active X11 session and the XTEST extension. Install `at-spi2-core` and the toolkit accessibility bridge for semantic UI inspection; support depends on each application exposing its accessibility tree. Chromium-based browsers may need to be launched with `--force-renderer-accessibility` to expose web contents. Install `xclip` for clipboard access and text typing. `notify-send`, `playerctl`, `wpctl`, and `brightnessctl` are optional for their corresponding desktop features. Wayland desktop control and tray support are not currently available on Linux; the activity overlay is also unavailable because Wayland does not permit an ordinary application to create a compositor-independent global overlay. Run `gemini-pc-mcp doctor` from the logged-in desktop session to check connectivity.
+Run the Linux binary from the logged-in X11 session. You need **XTEST** for keyboard and mouse input, an EWMH-compatible window manager for window actions, and `xclip` for clipboard access and typing.
 
-On X11, the activity overlay uses an override-redirect, click-through SHAPE window and a 32-bit ARGB visual when available. It matches the Windows blue-to-violet edge, breathing timing, 340x36 status pill, and 4-32 px thickness configuration. A compositorless or 24-bit display falls back to a solid SHAPE border. X11 has no equivalent to Windows `WDA_EXCLUDEFROMCAPTURE`; root/window screen capture may therefore include the overlay on some capture paths. Wayland sessions gracefully fall back to no overlay.
+<details>
+<summary>Accessibility, optional desktop tools and screenshots</summary>
 
-`screen_capture` skips OCR by default. Set `ocr: true` to include text recognized locally by Tesseract. On Debian/Ubuntu, install Tesseract and English language data with `sudo apt install tesseract-ocr tesseract-ocr-eng`. On Windows, install Tesseract OCR with English data and make `tesseract.exe` available on `PATH`. If OCR fails, the tool still returns the screenshot and reports the error in `ocr_error`.
+- **Linux accessibility.** Install `at-spi2-core` and your toolkit’s accessibility bridge. Apps must expose their accessibility tree. Chromium may need `--force-renderer-accessibility`.
+- **Linux integrations.** Install `notify-send` for notifications, `playerctl` for playback, `wpctl` for volume and `brightnessctl` for brightness as needed.
+- **Activity overlay.** Windows can hide the border from captures with `ui.hide_overlay_in_capture: true`. X11 captures may include the border. Without a compositor or 32-bit ARGB visual, the X11 overlay uses a solid border.
+- **Capture size.** The Windows source build limits a capture to 67,108,864 source pixels before resizing. For a larger virtual desktop, capture one monitor or region at a time.
+- **Optional OCR.** On a source build, set `ocr: true` on `screen_capture` to include locally recognized text. Install Tesseract and English data (`sudo apt install tesseract-ocr tesseract-ocr-eng` on Debian/Ubuntu or `tesseract.exe` on the Windows `PATH`). If OCR fails, the screenshot is still returned along with `ocr_error`.
+
+</details>
 
 ### 2. Start with an HTTPS tunnel
 
-The Gemini app requires a public HTTPS URL for custom connectors. Tailscale Funnel is recommended because it gives your PC a free permanent URL (`https://<your-pc>.<tailnet>.ts.net/mcp`) with no session timeouts:
+Gemini needs a public HTTPS URL for the MCP server. Install Tailscale on the PC you want to control and sign in. Start the server from your desktop session. If Tailscale prompts you to enable Funnel, follow the link and rerun the command.
+
+**Windows**
 
 ```powershell
 .\bin\gemini-pc-mcp.exe start --tunnel tailscale --tray
@@ -132,24 +149,16 @@ On Linux/X11, run the binary from the logged-in desktop session:
 
 You can also use `--tunnel ngrok`, `--tunnel cloudflared`, or your own reverse proxy via `--public-url https://...` (see [docs/tunnels.md](docs/tunnels.md)).
 
-Your terminal prints your MCP URL, pairing PIN, and local dashboard link:
-
-```text
-  gemini-pc-mcp 0.1.0 is running
-  Policy Profile  : full
-  Local Dashboard : http://127.0.0.1:8765/ui
-  Public MCP URL  : https://your-pc.your-tailnet.ts.net/mcp
-  Pairing PIN     : 853-158  (enter on OAuth consent page)
-```
+Copy the public URL ending in `/mcp` from the terminal. Keep the PIN private. The local dashboard is available at `http://127.0.0.1:8765/ui`.
 
 ### 3. Pair it in Gemini
 
-1. Open [gemini.google.com](https://gemini.google.com) and go to **Settings -> Connectors -> + Custom**.
-2. Paste your `https://.../mcp` URL and click **Next**.
-3. On your PC's authorization page, enter the 6-digit pairing PIN and click **Approve Access**.
-4. Click **Connect**, then mention `@PC Control` in any Gemini web or mobile chat.
+1. Open [Gemini on the web](https://gemini.google.com) and go to **Settings → Connected Apps → Custom apps**. If needed, look under **Personal Intelligence**. Check [Google’s eligibility and setup guide](https://support.google.com/gemini/answer/17209137) if the option is missing.
+2. Add the public MCP URL and select **Next**.
+3. Review the connection request on your PC’s authorization page, enter your six-digit PIN and select **Approve Access**.
+4. Select **Connect**. On the web or in the Gemini mobile app, type `@`, select **PC Control** and try `List my open windows`.
 
-The HTTP transport is stateless and tokens are saved locally, so restarting `gemini-pc-mcp` or rebooting your PC keeps Gemini connected without re-pairing. Detailed walkthrough and troubleshooting: [docs/gemini-app-setup.md](docs/gemini-app-setup.md).
+Pairing persists across restarts while the public URL and credentials remain valid. The PC, desktop session, server and tunnel must be running for remote control. See [troubleshooting](docs/gemini-app-setup.md#common-issues).
 
 ### 4. Optional: add the companion Gemini Skill
 
@@ -157,7 +166,7 @@ For faster runs and fewer wasted turns, add [skills/pc-control/SKILL.md](skills/
 
 ## Local clients (Gemini CLI, Claude Desktop, Cursor)
 
-No tunnel or OAuth needed when running locally. Use `--transport stdio`:
+A local client can start the server with `--transport stdio` without a tunnel or OAuth. Only grant access to clients you trust. Replace the example path with the absolute path to your executable.
 
 ```json
 {
@@ -170,7 +179,7 @@ No tunnel or OAuth needed when running locally. Use `--transport stdio`:
 }
 ```
 
-More local client configs in [docs/local-clients.md](docs/local-clients.md).
+For Linux, use the Linux executable path and start the client in your X11 desktop session. See [local client configurations](docs/local-clients.md).
 
 ## Tools included (30 tools + 3 resources)
 
@@ -178,10 +187,10 @@ More local client configs in [docs/local-clients.md](docs/local-clients.md).
 |---|---|---|
 | Screen & UI | `screen_info`, `screen_capture`, `ui_inspect`, `ui_click` | Monitor bounds, JPEG screenshots with optional local OCR (`ocr: true`), Windows UI Automation or Linux/X11 AT-SPI inspection, and semantic click by element name |
 | Mouse & Keyboard | `mouse_action`, `keyboard_action`, `gui_batch` | Smooth eased mouse movement/clicks/drag/scroll, Unicode typing and hotkeys, plus multi-step `gui_batch` sequences (`ui_click`, `ui_wait`, and optional `capture_after: true`) |
-| Automation | `batch_read`, `batch` | Run multiple read-only calls (`batch_read`, no approval prompt) or mixed/write calls (`batch`) in one request, cutting model roundtrips, quota use, and latency |
+| Automation | `batch_read`, `batch` | Run multiple read-only calls (`batch_read`) or mixed/write calls (`batch`) in one request, cutting model roundtrips, quota use, and latency |
 | Windows & Apps | `window_list`, `window_manage`, `app_launch` | List visible windows, focus/resize/minimize/maximize/close windows, and launch apps, files, or URLs |
-| Shell & Processes | `shell_exec`, `shell_session_start`, `shell_session_send`, `shell_session_close`, `process_list`, `process_kill` | One-shot PowerShell/cmd commands, persistent interactive terminal sessions, and process listing/termination |
-| Files | `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`, `fs_manage` | Line-range text reads, native image viewing (`.png`/`.jpg`/`.webp`), atomic writes, exact edits, directory trees, glob/regex search, and Recycle Bin safe deletes |
+| Shell & Processes | `shell_exec`, `shell_session_start`, `shell_session_send`, `shell_session_close`, `process_list`, `process_kill` | Host shell commands, persistent interactive terminal sessions, and process listing/termination |
+| Files | `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`, `fs_manage` | Line-range text reads, native image viewing (`.png`/`.jpg`/`.webp`), atomic writes, exact edits, directory trees, glob/regex search, and platform trash where supported |
 | System & Desktop | `system_info`, `clipboard_get`, `clipboard_set`, `notify`, `media_control`, `system_power` | CPU/RAM/disk/IP info, clipboard, desktop notifications, volume/media control, screen lock, sleep, and brightness where supported |
 
 Read-only MCP resources: `host://system/summary`, `host://windows/open`, `host://clipboard/text`.
@@ -205,10 +214,11 @@ gemini-pc-mcp version  Show build version
 flowchart LR
     Gemini["Gemini App (Web / Mobile)"] -- "HTTPS + Bearer Token" --> Tunnel["Tunnel (Tailscale / ngrok / cloudflared)"]
     Tunnel -- "127.0.0.1:8765" --> Auth["OAuth 2.1 + Host Allowlist"]
-    Local["Local Clients (Stdio)"] --> MCP
+    Local["Local Clients (Stdio)"] --> Policy
     Auth --> Policy["Policy Engine (Kill-Switch / Profiles / Audit)"]
     Policy --> MCP["MCP Core (30 Tools + 3 Resources)"]
-    MCP --> Win32["Windows Backend (Win32 / GDI / SendInput / UIA / Overlay / Tray)"]
+    MCP --> Win32["Windows (Win32 / GDI / SendInput / UIA / Overlay / Tray)"]
+    MCP --> X11["Linux (X11 / XTEST / EWMH / AT-SPI / Overlay)"]
     UI["Local UI (127.0.0.1:8765/ui)"] -. "Pause / Revoke / Live Log" .-> Policy
 ```
 

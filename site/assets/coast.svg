@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 310">
+  <defs>
+    <linearGradient id="beam">
+      <stop stop-color="#fff3ba" stop-opacity=".94"/>
+      <stop offset="1" stop-color="#fff3ba" stop-opacity="0"/>
+    </linearGradient>
+    <path id="star" d="M0-6 1-1 6 0 1 1 0 6-1 1-6 0-1-1Z" fill="#fff6ce"/>
+  </defs>
+  <g fill="#ffefb3">
+    <circle cx="1181" cy="109" r="33"/>
+    <use href="#star" x="102" y="116"/><use href="#star" x="431" y="22"/>
+    <use href="#star" x="694" y="122"/><use href="#star" x="1025" y="79"/>
+    <use href="#star" x="1349" y="45"/>
+  </g>
+  <path fill="#455bb3" d="M0 207 119 174 272 191 486 208 878 219 1002 199 1109 208 1225 190 1377 165 1440 169V310H0Z"/>
+  <path fill="#111f53" d="M0 221H1440V310H0Z"/>
+  <path fill="#1a2f75" d="m279 82-2 103h46l-5-103Z"/>
+  <path fill="#faf0d7" d="M285 79h28l12 118h-53Z"/>
+  <path fill="#ec6251" d="M282 108h34l3 28h-40Zm-6 54h46l3 35h-53ZM277 67l22-20 22 20Z"/>
+  <path fill="#101d46" d="M278 65h42v6h-42zm0 24h42v6h-42zm13 85h12v23h-12zm4-71h7v10h-7zm0 42h7v10h-7z"/>
+  <path fill="#ffe495" d="M285 71h28v18h-28z"/>
+  <path fill="url(#beam)" d="M311 71 868 16v160L311 89Z"/>
+  <path fill="#0c163c" d="M0 183 130 160 228 195 349 190 430 231 448 263 516 280 568 310H0Zm1440 27-65 5-81 49-38 46h184Z"/>
+  <path fill="none" stroke="#556fc3" stroke-width="2" d="M483 240h110m85 19h155m-283 16h92m76 19h230m-88-57h165m-89 40h109m-245-31h50"/>
+  <path fill="none" stroke="#ffe9a0" stroke-width="2" d="M1147 226h68m-94 10h71m-28 14h74m-94 17h48m-86 20h97m-84 14h34"/>
+</svg>
