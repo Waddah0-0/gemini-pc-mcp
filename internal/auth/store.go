@@ -186,6 +186,18 @@ func (s *Store) GetAccessToken(rawToken string) (*TokenRecord, bool) {
 	return &cp, true
 }
 
+func (s *Store) GetRefreshToken(rawToken string) (*TokenRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.state.RefreshTokens[hashSecret(rawToken)]
+	if !ok {
+		return nil, false
+	}
+	cp := *rec
+	cp.Scopes = append([]string(nil), rec.Scopes...)
+	return &cp, true
+}
+
 func (s *Store) ConsumeRefreshToken(rawToken string) (*TokenRecord, bool) {
 	h := hashSecret(rawToken)
 	s.mu.Lock()

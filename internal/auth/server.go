@@ -71,12 +71,12 @@ type Server struct {
 	store         *Store
 	httpClient    *http.Client
 
-	mu           sync.RWMutex
-	publicURL    string
+	mu            sync.RWMutex
+	publicURL     string
 	pairingSecret string
-	isPassphrase bool
-	pending      map[string]*pendingAuth
-	codes        map[string]*authCode
+	isPassphrase  bool
+	pending       map[string]*pendingAuth
+	codes         map[string]*authCode
 }
 
 // NewServer creates an embedded OAuth 2.1 server ready to serve MCP clients.
@@ -579,7 +579,7 @@ type tokenResponse struct {
 
 func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		s.writeTokenError(w, http.StatusMethodNotAllowed, "", "", "invalid_request", "method not allowed")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -587,7 +587,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 
 	params, err := parseTokenParams(r)
 	if err != nil {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		s.writeTokenError(w, http.StatusBadRequest, "", "", "invalid_request", err.Error())
 		return
 	}
 
@@ -600,7 +600,7 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 	case "refresh_token":
 		s.handleRefreshGrant(w, r, clientID, clientSecret, params)
 	default:
-		writeOAuthError(w, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code and refresh_token are supported")
+		s.writeTokenError(w, http.StatusBadRequest, "", clientID, "unsupported_grant_type", "only authorization_code and refresh_token are supported")
 	}
 }
 
@@ -611,7 +611,7 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 	resource := strings.TrimSpace(params.Get("resource"))
 
 	if codeStr == "" || codeVerifier == "" {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "code and code_verifier are required")
+		s.writeTokenError(w, http.StatusBadRequest, "authorization_code", clientID, "invalid_request", "code and code_verifier are required")
 		return
 	}
 
@@ -624,7 +624,7 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 	s.mu.Unlock()
 
 	if !ok || time.Now().After(ac.ExpiresAt) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "authorization code is invalid or expired")
+		s.writeTokenError(w, http.StatusBadRequest, "authorization_code", clientID, "invalid_grant", "authorization code is invalid or expired")
 		return
 	}
 
@@ -632,35 +632,35 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 		clientID = ac.ClientID
 	}
 	if clientID != ac.ClientID {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client_id mismatch")
+		s.writeTokenError(w, http.StatusUnauthorized, "authorization_code", clientID, "invalid_client", "client_id mismatch")
 		return
 	}
 	client, ok := s.store.GetClient(clientID)
 	if !ok {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "unknown client")
+		s.writeTokenError(w, http.StatusUnauthorized, "authorization_code", clientID, "invalid_client", "unknown client")
 		return
 	}
 	if err := verifyClientSecret(client, clientSecret); err != nil {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", err.Error())
+		s.writeTokenError(w, http.StatusUnauthorized, "authorization_code", clientID, "invalid_client", err.Error())
 		return
 	}
 	if redirectURI != "" && redirectURI != ac.RedirectURI {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri mismatch")
+		s.writeTokenError(w, http.StatusBadRequest, "authorization_code", clientID, "invalid_grant", "redirect_uri mismatch")
 		return
 	}
 	if !verifyPKCES256(codeVerifier, ac.CodeChallenge) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
+		s.writeTokenError(w, http.StatusBadRequest, "authorization_code", clientID, "invalid_grant", "PKCE verification failed")
 		return
 	}
 
 	boundResource := ac.Resource
 	if resource != "" {
 		if !resourceMatches(resource, s.BaseURL(r)) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource mismatch")
+			s.writeTokenError(w, http.StatusBadRequest, "authorization_code", clientID, "invalid_target", "resource mismatch")
 			return
 		}
 		if boundResource != "" && normalizeResource(boundResource) != normalizeResource(resource) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource does not match authorization request")
+			s.writeTokenError(w, http.StatusBadRequest, "authorization_code", clientID, "invalid_target", "resource does not match authorization request")
 			return
 		}
 		boundResource = resource
@@ -669,65 +669,79 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 		boundResource = s.BaseURL(r) + "/mcp"
 	}
 
-	s.issueAndRespondTokens(w, client.ClientID, client.ClientName, strings.Fields(ac.Scope), boundResource)
+	s.issueAndRespondTokens(w, "authorization_code", client, strings.Fields(ac.Scope), boundResource, "")
 }
 
 func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clientID, clientSecret string, params url.Values) {
 	rawRefresh := strings.TrimSpace(params.Get("refresh_token"))
 	if rawRefresh == "" {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_request", "refresh_token is required")
+		s.writeTokenError(w, http.StatusBadRequest, "refresh_token", clientID, "invalid_request", "refresh_token is required")
 		return
 	}
-	rec, ok := s.store.ConsumeRefreshToken(rawRefresh)
+	rec, ok := s.store.GetRefreshToken(rawRefresh)
 	if !ok || time.Now().After(rec.ExpiresAt) {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_grant", "refresh_token is invalid or expired")
+		s.writeTokenError(w, http.StatusBadRequest, "refresh_token", clientID, "invalid_grant", "refresh_token is invalid or expired")
 		return
 	}
 	if clientID != "" && clientID != rec.ClientID {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client_id mismatch")
+		s.writeTokenError(w, http.StatusUnauthorized, "refresh_token", clientID, "invalid_client", "client_id mismatch")
 		return
 	}
-	client, ok := s.store.GetClient(rec.ClientID)
+	if clientID == "" {
+		clientID = rec.ClientID
+	}
+	client, ok := s.store.GetClient(clientID)
 	if !ok {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", "client no longer registered")
+		s.writeTokenError(w, http.StatusUnauthorized, "refresh_token", clientID, "invalid_client", "client no longer registered")
 		return
 	}
 	if err := verifyClientSecret(client, clientSecret); err != nil {
-		writeOAuthError(w, http.StatusUnauthorized, "invalid_client", err.Error())
+		s.writeTokenError(w, http.StatusUnauthorized, "refresh_token", clientID, "invalid_client", err.Error())
 		return
 	}
 
 	resource := rec.Resource
 	if reqRes := strings.TrimSpace(params.Get("resource")); reqRes != "" {
 		if !resourceMatches(reqRes, s.BaseURL(r)) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_target", "resource mismatch")
+			s.writeTokenError(w, http.StatusBadRequest, "refresh_token", clientID, "invalid_target", "resource mismatch")
 			return
 		}
 		resource = reqRes
 	}
-	s.issueAndRespondTokens(w, client.ClientID, client.ClientName, rec.Scopes, resource)
+	// Confidential clients can retry a lost response. Public clients must rotate.
+	if !isConfidentialClient(client) {
+		consumed, ok := s.store.ConsumeRefreshToken(rawRefresh)
+		if !ok || time.Now().After(consumed.ExpiresAt) {
+			s.writeTokenError(w, http.StatusBadRequest, "refresh_token", clientID, "invalid_grant", "refresh_token is invalid or expired")
+			return
+		}
+		rawRefresh = ""
+	}
+	s.issueAndRespondTokens(w, "refresh_token", client, rec.Scopes, resource, rawRefresh)
 }
 
-func (s *Server) issueAndRespondTokens(w http.ResponseWriter, clientID, clientName string, scopes []string, resource string) {
+func (s *Server) issueAndRespondTokens(w http.ResponseWriter, grantType string, client *Client, scopes []string, resource, rawRefresh string) {
 	if len(scopes) == 0 {
 		scopes = []string{DefaultScope}
 	}
 	rawAccess, err := randomToken(32)
 	if err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to generate access token")
+		s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to generate access token")
 		return
 	}
-	rawRefresh, err := randomToken(36)
-	if err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to generate refresh token")
-		return
+	if rawRefresh == "" {
+		rawRefresh, err = randomToken(36)
+		if err != nil {
+			s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to generate refresh token")
+			return
+		}
 	}
 
 	now := time.Now().UTC()
 	accessRec := &TokenRecord{
 		TokenHash:  hashSecret(rawAccess),
-		ClientID:   clientID,
-		ClientName: clientName,
+		ClientID:   client.ClientID,
+		ClientName: client.ClientName,
 		Scopes:     scopes,
 		Resource:   resource,
 		IssuedAt:   now,
@@ -735,15 +749,15 @@ func (s *Server) issueAndRespondTokens(w http.ResponseWriter, clientID, clientNa
 	}
 	refreshRec := &TokenRecord{
 		TokenHash:  hashSecret(rawRefresh),
-		ClientID:   clientID,
-		ClientName: clientName,
+		ClientID:   client.ClientID,
+		ClientName: client.ClientName,
 		Scopes:     scopes,
 		Resource:   resource,
 		IssuedAt:   now,
 		ExpiresAt:  now.Add(s.refreshTTL),
 	}
 	if err := s.store.PutTokens(accessRec, refreshRec); err != nil {
-		writeOAuthError(w, http.StatusInternalServerError, "server_error", "failed to persist tokens")
+		s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to persist tokens")
 		return
 	}
 
@@ -1056,8 +1070,12 @@ func verifyPKCES256(verifier, challenge string) bool {
 	return subtle.ConstantTimeCompare([]byte(computed), []byte(challenge)) == 1
 }
 
+func isConfidentialClient(c *Client) bool {
+	return c != nil && c.TokenEndpointAuthMethod != "none" && c.ClientSecretHash != ""
+}
+
 func verifyClientSecret(client *Client, providedSecret string) error {
-	if client.TokenEndpointAuthMethod == "none" || client.ClientSecretHash == "" {
+	if !isConfidentialClient(client) {
 		return nil
 	}
 	if providedSecret == "" {
@@ -1168,6 +1186,16 @@ func redirectWithError(w http.ResponseWriter, r *http.Request, redirectURI, stat
 	}
 	u.RawQuery = q.Encode()
 	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+func (s *Server) writeTokenError(w http.ResponseWriter, status int, grantType, clientID, code, desc string) {
+	// Never echo arbitrary request values or client metadata URLs into logs.
+	if c, ok := s.store.GetClient(clientID); !ok || (c.Source != "dcr" && c.Source != "static") {
+		clientID = ""
+	}
+	fmt.Fprintf(os.Stderr, "[%s] OAUTH /oauth/token -> %d grant_type=%q client_id=%q error=%q\n",
+		time.Now().Format(time.RFC3339), status, grantType, clientID, code)
+	writeOAuthError(w, status, code, desc)
 }
 
 func writeOAuthError(w http.ResponseWriter, status int, code, desc string) {
