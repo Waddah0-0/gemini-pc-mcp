@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+var (
+	ErrRefreshTokenInvalid = errors.New("refresh_token is invalid or expired")
+	ErrClientNotFound      = errors.New("client no longer registered")
+)
+
 // Client represents a registered OAuth 2.1 client (via DCR, CIMD, or static config).
 type Client struct {
 	ClientID                string    `json:"client_id"`
@@ -141,7 +146,7 @@ func (s *Store) GetClient(clientID string) (*Client, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	c, ok := s.state.Clients[clientID]
-	if !ok {
+	if !ok || c == nil {
 		return nil, false
 	}
 	cp := *c
@@ -163,12 +168,41 @@ func (s *Store) PutTokens(access, refresh *TokenRecord) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.pruneExpiredLocked()
+	return s.putTokensLocked(access, refresh)
+}
+
+// RefreshTokens revalidates and preserves a confidential client's refresh
+// token under the same lock as revocation so a stale read cannot undo it.
+func (s *Store) RefreshTokens(rawRefresh string, access, refresh *TokenRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pruneExpiredLocked()
+
+	h := hashSecret(rawRefresh)
+	existing, ok := s.state.RefreshTokens[h]
+	if !ok || time.Now().After(existing.ExpiresAt) ||
+		refresh == nil || refresh.TokenHash != h || existing.ClientID != refresh.ClientID {
+		return ErrRefreshTokenInvalid
+	}
+	client, ok := s.state.Clients[existing.ClientID]
+	if !ok || client == nil {
+		return ErrClientNotFound
+	}
+	if !isConfidentialClient(client) {
+		return ErrRefreshTokenInvalid
+	}
+	return s.putTokensLocked(access, refresh)
+}
+
+func (s *Store) putTokensLocked(access, refresh *TokenRecord) error {
 	if access != nil {
 		cp := *access
+		cp.Scopes = append([]string(nil), access.Scopes...)
 		s.state.AccessTokens[access.TokenHash] = &cp
 	}
 	if refresh != nil {
 		cp := *refresh
+		cp.Scopes = append([]string(nil), refresh.Scopes...)
 		s.state.RefreshTokens[refresh.TokenHash] = &cp
 	}
 	return s.saveLocked()
@@ -183,6 +217,18 @@ func (s *Store) GetAccessToken(rawToken string) (*TokenRecord, bool) {
 		return nil, false
 	}
 	cp := *rec
+	return &cp, true
+}
+
+func (s *Store) GetRefreshToken(rawToken string) (*TokenRecord, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.state.RefreshTokens[hashSecret(rawToken)]
+	if !ok {
+		return nil, false
+	}
+	cp := *rec
+	cp.Scopes = append([]string(nil), rec.Scopes...)
 	return &cp, true
 }
 
