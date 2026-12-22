@@ -247,14 +247,28 @@ func (s *Server) VerifyToken(ctx context.Context, token string, req *http.Reques
 			return nil, mcpauth.ErrInvalidToken
 		}
 	}
+	extra := map[string]any{
+		"client_name": rec.ClientName,
+		"resource":    rec.Resource,
+	}
+	if cl, found := s.store.GetClient(rec.ClientID); found && cl != nil {
+		if extra["client_name"] == "" && cl.ClientName != "" {
+			extra["client_name"] = cl.ClientName
+		}
+		if len(cl.RedirectURIs) > 0 {
+			extra["redirect_uris"] = append([]string(nil), cl.RedirectURIs...)
+		}
+	}
+	if req != nil {
+		if ua := strings.TrimSpace(req.UserAgent()); ua != "" {
+			extra["user_agent"] = ua
+		}
+	}
 	return &mcpauth.TokenInfo{
 		Scopes:     rec.Scopes,
 		Expiration: rec.ExpiresAt,
 		UserID:     rec.ClientID,
-		Extra: map[string]any{
-			"client_name": rec.ClientName,
-			"resource":    rec.Resource,
-		},
+		Extra:      extra,
 	}, nil
 }
 

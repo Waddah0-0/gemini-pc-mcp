@@ -23,7 +23,8 @@ type Dependencies struct {
 	Transport  string // "http" or "stdio"
 	PublicURL  string // optional external HTTPS base URL (used for icon URLs)
 	OnActivity func(toolName, label string)
-	Registry   *Registry // populated by Register, used by the batch tool
+	Cancel     *CancelController // optional user-interrupt controller (Esc key on Windows)
+	Registry   *Registry         // populated by Register, used by the batch tool
 }
 
 // ToolInvoker executes a registered tool with decoded JSON-style arguments.
@@ -85,50 +86,54 @@ func IsGUITool(name string) bool {
 	}
 }
 
-func activityLabel(tool *mcp.Tool) string {
+func activityLabel(ctx context.Context, tool *mcp.Tool) string {
+	client := ClientLabelFromContext(ctx)
+	var action string
 	switch tool.Name {
 	case "screen_capture":
-		return "Gemini · Viewing screen"
+		action = "Viewing screen"
 	case "screen_info":
-		return "Gemini · Checking displays"
+		action = "Checking displays"
 	case "mouse_action":
-		return "Gemini · Moving mouse"
+		action = "Moving mouse"
 	case "keyboard_action":
-		return "Gemini · Typing / key input"
+		action = "Typing / key input"
 	case "gui_batch":
-		return "Gemini · Running GUI sequence"
+		action = "Running GUI sequence"
 	case "batch":
-		return "Gemini · Running tool batch"
+		action = "Running tool batch"
 	case "batch_read":
-		return "Gemini · Reading data in batch"
+		action = "Reading data in batch"
 	case "ui_inspect":
-		return "Gemini · Inspecting UI"
+		action = "Inspecting UI"
 	case "ui_click":
-		return "Gemini · Clicking UI element"
+		action = "Clicking UI element"
 	case "window_list":
-		return "Gemini · Checking windows"
+		action = "Checking windows"
 	case "window_manage":
-		return "Gemini · Managing window"
+		action = "Managing window"
 	case "app_launch":
-		return "Gemini · Opening app"
+		action = "Opening app"
 	case "shell_exec":
-		return "Gemini · Running command"
+		action = "Running command"
 	case "shell_session_start", "shell_session_send", "shell_session_close":
-		return "Gemini · Interactive terminal"
+		action = "Interactive terminal"
 	case "fs_read", "fs_write", "fs_edit", "fs_list", "fs_search", "fs_manage":
-		return "Gemini · Working with files"
+		action = "Working with files"
 	case "clipboard_get", "clipboard_set":
-		return "Gemini · Using clipboard"
+		action = "Using clipboard"
 	case "notify":
-		return "Gemini · Sending notification"
+		action = "Sending notification"
 	case "media_control":
-		return "Gemini · Adjusting media"
+		action = "Adjusting media"
 	default:
 		if tool.Title != "" {
-			return "Gemini · " + tool.Title
+			action = tool.Title
+		} else {
+			action = tool.Name
 		}
-		return "Gemini · " + tool.Name
 	}
+	return client + " · " + action
 }
 
 // BoolPtr returns a pointer to b (convenience for ToolAnnotations.DestructiveHint / OpenWorldHint).
@@ -237,11 +242,29 @@ func Register[In, Out any](
 			return nil, err
 		}
 
+		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
+		if cancelErr != nil {
+			deps.Policy.RecordAudit(policy.AuditEvent{
+				ClientID:   clientID,
+				Transport:  deps.Transport,
+				Tool:       tool.Name,
+				Args:       argsSummary,
+				DurationMs: time.Since(start).Milliseconds(),
+				OK:         false,
+				Error:      cancelErr.Error(),
+			})
+			return nil, cancelErr
+		}
+		defer done()
+
 		if deps.OnActivity != nil {
-			deps.OnActivity(tool.Name, activityLabel(tool))
+			deps.OnActivity(tool.Name, activityLabel(ctx, tool))
 		}
 
-		out, err := handler(ctx, input)
+		out, err := handler(callCtx, input)
+		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
+			err = ErrUserCancelled
+		}
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,
@@ -270,7 +293,8 @@ func Register[In, Out any](
 
 	deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invoke))
 
-	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		ctx = attachSessionClient(ctx, req)
 		res, err := invoke(ctx, input)
 		return res, nil, err
 	})
@@ -311,11 +335,29 @@ func RegisterRaw[In any](
 			return nil, err
 		}
 
+		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
+		if cancelErr != nil {
+			deps.Policy.RecordAudit(policy.AuditEvent{
+				ClientID:   clientID,
+				Transport:  deps.Transport,
+				Tool:       tool.Name,
+				Args:       argsSummary,
+				DurationMs: time.Since(start).Milliseconds(),
+				OK:         false,
+				Error:      cancelErr.Error(),
+			})
+			return nil, cancelErr
+		}
+		defer done()
+
 		if deps.OnActivity != nil {
-			deps.OnActivity(tool.Name, activityLabel(tool))
+			deps.OnActivity(tool.Name, activityLabel(ctx, tool))
 		}
 
-		res, err := handler(ctx, input)
+		res, err := handler(callCtx, input)
+		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
+			err = ErrUserCancelled
+		}
 		ev := policy.AuditEvent{
 			ClientID:   clientID,
 			Transport:  deps.Transport,
@@ -333,8 +375,19 @@ func RegisterRaw[In any](
 
 	deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invoke))
 
-	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, _ *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
+		ctx = attachSessionClient(ctx, req)
 		res, err := invoke(ctx, input)
 		return res, nil, err
 	})
+}
+
+func attachSessionClient(ctx context.Context, req *mcp.CallToolRequest) context.Context {
+	if req == nil || req.Session == nil {
+		return ctx
+	}
+	if init := req.Session.InitializeParams(); init != nil && init.ClientInfo != nil && init.ClientInfo.Name != "" {
+		return WithSessionClientName(ctx, init.ClientInfo.Name)
+	}
+	return ctx
 }

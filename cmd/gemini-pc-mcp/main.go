@@ -150,12 +150,17 @@ func cmdStart(args []string) error {
 	}
 	defer pol.Close()
 
+	cancelCtrl := tools.NewCancelController(3500 * time.Millisecond)
+
 	ov := overlay.New(overlay.Options{
 		Enabled:         cfg.UI.OverlayActive(),
 		HideInCapture:   cfg.UI.HideOverlayInCapture,
 		BorderColorHex:  cfg.UI.BorderColor,
 		BorderThickness: cfg.UI.BorderThickness,
 		IdleHideAfter:   time.Duration(cfg.UI.IdleHideSec) * time.Second,
+		OnCancel: func() {
+			cancelCtrl.Trigger()
+		},
 	})
 	defer ov.Close()
 
@@ -168,6 +173,7 @@ func cmdStart(args []string) error {
 		Platform:  plat,
 		Transport: mode,
 		PublicURL: cfg.Server.PublicURL,
+		Cancel:    cancelCtrl,
 		OnActivity: func(toolName, label string) {
 			if toolName == "notify" {
 				// Notifications typically signal the end of a task; drop the border right away.
@@ -185,6 +191,9 @@ func cmdStart(args []string) error {
 	})
 
 	if mode == "stdio" {
+		if w, ok := plat.(interface{ Warmup() }); ok {
+			w.Warmup()
+		}
 		return server.RunStdio(ctx, mcpSrv)
 	}
 	if mode != "http" {
@@ -212,6 +221,9 @@ func cmdStart(args []string) error {
 	ln, err := net.Listen("tcp", cfg.ListenAddr())
 	if err != nil {
 		return fmt.Errorf("listen on %s: %w", cfg.ListenAddr(), err)
+	}
+	if w, ok := plat.(interface{ Warmup() }); ok {
+		w.Warmup()
 	}
 
 	httpSrv := &http.Server{

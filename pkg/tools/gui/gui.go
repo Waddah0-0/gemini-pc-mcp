@@ -408,7 +408,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "move", "click", "double_click", "right_click", "middle_click", "drag", "scroll":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (%s)", idx+1, len(in.Actions), kind))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (%s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), kind))
 				}
 				px, py := step.X, step.Y
 				endX, endY := step.EndX, step.EndY
@@ -437,7 +437,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "ui_click":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (click %s)", idx+1, len(in.Actions), step.Name))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (click %s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), step.Name))
 				}
 				el, err := findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType)
 				if err != nil {
@@ -452,7 +452,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "ui_wait":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (waiting %s)", idx+1, len(in.Actions), step.Name))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (waiting %s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), step.Name))
 				}
 				timeoutMs := step.Ms
 				if timeoutMs <= 0 {
@@ -479,7 +479,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "type_text", "key_press", "key_combo", "key_down", "key_up":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("Gemini · Step %d/%d (%s)", idx+1, len(in.Actions), kind))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (%s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), kind))
 				}
 				if err := deps.Platform.KeyboardAction(ctx, platform.KeyboardActionRequest{
 					Action: kind,
@@ -494,7 +494,11 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 			}
 
 			if idx < len(in.Actions)-1 && kind != "sleep" && kind != "wait" {
-				time.Sleep(time.Duration(stepDelay) * time.Millisecond)
+				select {
+				case <-time.After(time.Duration(stepDelay) * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 		}
 
@@ -505,7 +509,11 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 		var content []mcp.Content
 
 		if in.CaptureAfter {
-			time.Sleep(120 * time.Millisecond)
+			select {
+			case <-time.After(70 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 			displayIdx := -2 // Active foreground window's monitor by default.
 			if in.DisplayIndex != nil {
 				displayIdx = *in.DisplayIndex
@@ -517,6 +525,9 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				Quality:      75,
 			})
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				summary["capture_error"] = err.Error()
 			} else {
 				summary["capture"] = res

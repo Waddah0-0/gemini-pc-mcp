@@ -9,6 +9,7 @@ type Options struct {
 	BorderColorHex  string        // e.g. "#1D6BF3"
 	BorderThickness int           // base inset scale in pixels (4 to 32)
 	IdleHideAfter   time.Duration // auto-hide duration after last activity
+	OnCancel        func()        // optional callback invoked when the user presses physical Esc while active (Windows)
 }
 
 // Overlay displays a click-through visual indicator while an AI agent is actively controlling the host PC.

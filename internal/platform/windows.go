@@ -89,6 +89,9 @@ type windowsBackend struct {
 
 // New returns the native Windows Platform implementation (pure Go Win32 syscalls, no CGo).
 func New() Platform {
+	globalUIA.mu.Lock()
+	globalUIA.closed = false
+	globalUIA.mu.Unlock()
 	return &windowsBackend{smoothMouse: true}
 }
 
@@ -99,8 +102,21 @@ func (b *windowsBackend) SetSmoothMouse(enabled bool) {
 func (b *windowsBackend) Close() error {
 	globalUIA.mu.Lock()
 	defer globalUIA.mu.Unlock()
+	globalUIA.closed = true
 	globalUIA.resetLocked()
 	return nil
+}
+
+// Warmup pre-starts the persistent PowerShell UI Automation worker asynchronously
+// so the first ui_inspect or ui_click call avoids cold-start latency.
+func (b *windowsBackend) Warmup() {
+	go func() {
+		globalUIA.mu.Lock()
+		if !globalUIA.closed {
+			_ = globalUIA.ensureStartedLocked()
+		}
+		globalUIA.mu.Unlock()
+	}()
 }
 
 // InitDPI enables Per-Monitor DPI Awareness v2 so screenshots and mouse coordinates stay 1:1.
