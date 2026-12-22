@@ -5,8 +5,11 @@ package platform
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -67,12 +70,12 @@ func TestBuildNotifyCommandIsolatesUntrustedInput(t *testing.T) {
 	t.Setenv(notifyTitleEnvKey, "stale-title")
 	t.Setenv(notifyMessageEnvKey, "stale-message")
 
-	titlePayload := "Alert $(whoami) $env:USERNAME \"q\" 'sq' `bt`\x00\x07\uFFFE\uFFFF"
-	msgPayload := "Done \"); Start-Process calc.exe; # $(Set-Content -Path $env:TEMP\\poc.txt -Value (whoami)) `n\t\r\n\x00\x01\x1F\uFFFE\uFFFF<tag>&</tag>"
+	titlePayload := "Alert $(whoami) $env:USERNAME \"q\" 'sq' `bt`\x00\x07\x7F\uFFFE\uFFFF"
+	msgPayload := "Done \"); Start-Process calc.exe; # $(Set-Content -Path $env:TEMP\\poc.txt -Value (whoami)) `n\t\r\n\x00\x01\x1F\x7F\uFFFE\uFFFF<tag>&</tag>"
 
 	cmd := buildNotifyCommand(context.Background(), titlePayload, msgPayload)
 
-	wantArgs := []string{"powershell.exe", "-NoProfile", "-NonInteractive", "-Command", notifyToastScript}
+	wantArgs := []string{resolveWindowsPowerShell(), "-NoProfile", "-NonInteractive", "-Command", notifyToastScript}
 	if len(cmd.Args) != len(wantArgs) {
 		t.Fatalf("cmd.Args len = %d, want %d", len(cmd.Args), len(wantArgs))
 	}
@@ -80,6 +83,12 @@ func TestBuildNotifyCommandIsolatesUntrustedInput(t *testing.T) {
 		if cmd.Args[i] != wantArgs[i] {
 			t.Fatalf("cmd.Args[%d] = %q, want %q", i, cmd.Args[i], wantArgs[i])
 		}
+	}
+	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow {
+		t.Fatalf("expected cmd.SysProcAttr.HideWindow = true, got %+v", cmd.SysProcAttr)
+	}
+	if cmd.WaitDelay != powershellWaitDelay {
+		t.Fatalf("cmd.WaitDelay = %v, want %v", cmd.WaitDelay, powershellWaitDelay)
 	}
 	joinedArgs := strings.Join(cmd.Args, "\n")
 	for _, tok := range []string{"$(whoami)", "$env:USERNAME", "Start-Process", "Set-Content", "`bt`", "\x00"} {
@@ -104,7 +113,7 @@ func TestBuildNotifyCommandIsolatesUntrustedInput(t *testing.T) {
 		t.Errorf("%s = %q, want [%q]", notifyMessageEnvKey, msgs, wantMsg)
 	}
 
-	for _, emptyTitle := range []string{"", "   \t\n", "\x00\x07\uFFFE\uFFFF"} {
+	for _, emptyTitle := range []string{"", "   \t\n", "\x00\x07\x7F\uFFFE\uFFFF"} {
 		emptyCmd := buildNotifyCommand(context.Background(), emptyTitle, "")
 		if got := envValues(emptyCmd.Env, notifyTitleEnvKey); len(got) != 1 || got[0] != "PC Control (gemini-pc-mcp)" {
 			t.Errorf("emptyTitle=%q: title env = %q, want default", emptyTitle, got)
@@ -120,7 +129,7 @@ func TestSanitizeToastTextAndEnv(t *testing.T) {
 	for r := rune(0); r < 0x20; r++ {
 		raw.WriteRune(r)
 	}
-	raw.WriteString("ok\uFFFE\uFFFFend")
+	raw.WriteString("ok\x7F\uFFFE\uFFFFend")
 	if got := sanitizeToastText(raw.String(), maxNotifyTitleRunes); got != "\t\n\rokend" {
 		t.Fatalf("sanitizeToastText = %q, want %q", got, "\t\n\rokend")
 	}
@@ -151,5 +160,56 @@ func TestSanitizeToastTextAndEnv(t *testing.T) {
 	want := []string{"PATH=C:\\Windows", "OTHER=keep", "GEMINI_PC_NOTIFY_TITLE=NewTitle", "GEMINI_PC_NOTIFY_MESSAGE="}
 	if strings.Join(env, "\n") != strings.Join(want, "\n") {
 		t.Errorf("notifyCommandEnv = %q, want %q", env, want)
+	}
+}
+
+func TestPowerShellCommandHardening(t *testing.T) {
+	if got := resolveWindowsPowerShellFromRoot(""); got != "powershell.exe" {
+		t.Fatalf("empty SystemRoot: got %q, want powershell.exe", got)
+	}
+	if got := resolveWindowsPowerShellFromRoot(t.TempDir()); got != "powershell.exe" {
+		t.Fatalf("missing binary under SystemRoot: got %q, want powershell.exe", got)
+	}
+
+	fakeRoot := t.TempDir()
+	fakeExe := filepath.Join(fakeRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	if err := os.MkdirAll(filepath.Dir(fakeExe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fakeExe, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolveWindowsPowerShellFromRoot(fakeRoot); got != fakeExe {
+		t.Fatalf("existing binary under SystemRoot: got %q, want %q", got, fakeExe)
+	}
+
+	if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+		wantHost := filepath.Join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		if _, err := os.Stat(wantHost); err == nil {
+			if got := resolveWindowsPowerShell(); got != wantHost {
+				t.Fatalf("resolveWindowsPowerShell() = %q, want %q", got, wantHost)
+			}
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"nil_ctx", nil},
+		{"with_ctx", context.Background()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newHiddenPowerShellCommand(tc.ctx, "Write-Output ok")
+			if cmd.SysProcAttr == nil || !cmd.SysProcAttr.HideWindow {
+				t.Fatalf("expected HideWindow=true, got %+v", cmd.SysProcAttr)
+			}
+			if cmd.WaitDelay != 2*time.Second {
+				t.Fatalf("WaitDelay = %v, want 2s", cmd.WaitDelay)
+			}
+			if len(cmd.Args) != 5 || cmd.Args[0] != resolveWindowsPowerShell() || cmd.Args[4] != "Write-Output ok" {
+				t.Fatalf("unexpected cmd.Args: %q", cmd.Args)
+			}
+		})
 	}
 }

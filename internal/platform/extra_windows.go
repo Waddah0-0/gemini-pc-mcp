@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -196,7 +197,7 @@ func (w *uiaWorker) ensureStartedLocked() error {
 	}
 	w.resetLocked()
 
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", uiaWorkerScript)
+	cmd := newHiddenPowerShellCommand(nil, uiaWorkerScript)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -367,7 +368,37 @@ const (
 	notifyMessageEnvKey = "GEMINI_PC_NOTIFY_MESSAGE"
 	maxNotifyTitleRunes = 256
 	maxNotifyMsgRunes   = 2048
+	powershellWaitDelay = 2 * time.Second
 )
+
+func resolveWindowsPowerShell() string {
+	return resolveWindowsPowerShellFromRoot(os.Getenv("SystemRoot"))
+}
+
+func resolveWindowsPowerShellFromRoot(systemRoot string) string {
+	root := strings.TrimSpace(systemRoot)
+	if root != "" {
+		candidate := filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			return candidate
+		}
+	}
+	return "powershell.exe"
+}
+
+func newHiddenPowerShellCommand(ctx context.Context, script string) *exec.Cmd {
+	exe := resolveWindowsPowerShell()
+	args := []string{"-NoProfile", "-NonInteractive", "-Command", script}
+	var cmd *exec.Cmd
+	if ctx != nil {
+		cmd = exec.CommandContext(ctx, exe, args...)
+	} else {
+		cmd = exec.Command(exe, args...)
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.WaitDelay = powershellWaitDelay
+	return cmd
+}
 
 const notifyToastScript = `
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
@@ -383,8 +414,8 @@ $notifier.Show($toast)
 `
 
 // sanitizeToastText removes XML 1.0 invalid control characters (< 0x20 except
-// tab/LF/CR) and non-characters (0xFFFE, 0xFFFF), and caps output to maxRunes
-// runes when maxRunes > 0.
+// tab/LF/CR), ASCII DEL (0x7F), and non-characters (0xFFFE, 0xFFFF), and caps
+// output to maxRunes runes when maxRunes > 0.
 func sanitizeToastText(s string, maxRunes int) string {
 	growCap := len(s)
 	if maxRunes > 0 && growCap > maxRunes*4 {
@@ -394,7 +425,7 @@ func sanitizeToastText(s string, maxRunes int) string {
 	b.Grow(growCap)
 	n := 0
 	for _, r := range s {
-		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') || r == 0x7F {
 			continue
 		}
 		if r == 0xFFFE || r == 0xFFFF {
@@ -434,7 +465,7 @@ func buildNotifyCommand(ctx context.Context, title, message string) *exec.Cmd {
 	}
 	cleanMessage := sanitizeToastText(message, maxNotifyMsgRunes)
 
-	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", notifyToastScript)
+	cmd := newHiddenPowerShellCommand(ctx, notifyToastScript)
 	cmd.Env = notifyCommandEnv(os.Environ(), cleanTitle, cleanMessage)
 	return cmd
 }
@@ -542,7 +573,7 @@ func (b *windowsBackend) PowerAction(ctx context.Context, action string, brightn
 		script := fmt.Sprintf(`(Get-WmiObject -Namespace root/WMI -Class WmiMonitorBrightnessMethods).WmiSetBrightness(1, %d)`, brightness)
 		execCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		defer cancel()
-		cmd := exec.CommandContext(execCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+		cmd := newHiddenPowerShellCommand(execCtx, script)
 		if out, err := cmd.CombinedOutput(); err != nil {
 			return fmt.Errorf("set brightness failed (supported on laptop internal displays): %w (%s)", err, strings.TrimSpace(string(out)))
 		}
