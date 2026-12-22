@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -361,31 +362,88 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 	return elems, winTitle, nil
 }
 
-// Notify displays a native Windows toast notification.
-func (b *windowsBackend) Notify(ctx context.Context, title, message string) error {
-	if strings.TrimSpace(title) == "" {
-		title = "PC Control (gemini-pc-mcp)"
-	}
-	esc := func(s string) string {
-		s = strings.ReplaceAll(s, "&", "&amp;")
-		s = strings.ReplaceAll(s, "<", "&lt;")
-		s = strings.ReplaceAll(s, ">", "&gt;")
-		s = strings.ReplaceAll(s, "'", "''")
-		return s
-	}
-	script := fmt.Sprintf(`
+const (
+	notifyTitleEnvKey   = "GEMINI_PC_NOTIFY_TITLE"
+	notifyMessageEnvKey = "GEMINI_PC_NOTIFY_MESSAGE"
+	maxNotifyTitleRunes = 256
+	maxNotifyMsgRunes   = 2048
+)
+
+const notifyToastScript = `
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>%s</text><text id='2'>%s</text></binding></visual></toast>")
+$xml.LoadXml('<toast><visual><binding template="ToastText02"><text id="1"></text><text id="2"></text></binding></visual></toast>')
+$nodes = $xml.GetElementsByTagName('text')
+$nodes.Item(0).AppendChild($xml.CreateTextNode([string]$env:GEMINI_PC_NOTIFY_TITLE)) | Out-Null
+$nodes.Item(1).AppendChild($xml.CreateTextNode([string]$env:GEMINI_PC_NOTIFY_MESSAGE)) | Out-Null
 $toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
 $notifier = [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe')
 $notifier.Show($toast)
-`, esc(title), esc(message))
+`
 
+// sanitizeToastText removes XML 1.0 invalid control characters (< 0x20 except
+// tab/LF/CR) and non-characters (0xFFFE, 0xFFFF), and caps output to maxRunes
+// runes when maxRunes > 0.
+func sanitizeToastText(s string, maxRunes int) string {
+	growCap := len(s)
+	if maxRunes > 0 && growCap > maxRunes*4 {
+		growCap = maxRunes * 4
+	}
+	var b strings.Builder
+	b.Grow(growCap)
+	n := 0
+	for _, r := range s {
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' {
+			continue
+		}
+		if r == 0xFFFE || r == 0xFFFF {
+			continue
+		}
+		if maxRunes > 0 && n >= maxRunes {
+			break
+		}
+		b.WriteRune(r)
+		n++
+	}
+	return b.String()
+}
+
+// notifyCommandEnv returns a copy of base with any pre-existing notify env
+// entries removed (case-insensitively on Windows) and the new values appended.
+func notifyCommandEnv(base []string, title, message string) []string {
+	env := make([]string, 0, len(base)+2)
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(k, notifyTitleEnvKey) || strings.EqualFold(k, notifyMessageEnvKey) {
+			continue
+		}
+		env = append(env, kv)
+	}
+	env = append(env,
+		notifyTitleEnvKey+"="+title,
+		notifyMessageEnvKey+"="+message,
+	)
+	return env
+}
+
+func buildNotifyCommand(ctx context.Context, title, message string) *exec.Cmd {
+	cleanTitle := sanitizeToastText(title, maxNotifyTitleRunes)
+	if strings.TrimSpace(cleanTitle) == "" {
+		cleanTitle = "PC Control (gemini-pc-mcp)"
+	}
+	cleanMessage := sanitizeToastText(message, maxNotifyMsgRunes)
+
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", notifyToastScript)
+	cmd.Env = notifyCommandEnv(os.Environ(), cleanTitle, cleanMessage)
+	return cmd
+}
+
+// Notify displays a native Windows toast notification.
+func (b *windowsBackend) Notify(ctx context.Context, title, message string) error {
 	execCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(execCtx, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script)
+	cmd := buildNotifyCommand(execCtx, title, message)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("toast notification failed: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
