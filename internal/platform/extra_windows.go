@@ -52,6 +52,7 @@ type shFileOpStructW struct {
 // InspectUI avoids the ~1.2s CLR cold-start and uses CacheRequest + FindAll for ~50ms queries.
 type uiaWorker struct {
 	mu     sync.Mutex
+	closed bool
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
@@ -186,6 +187,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 `
 
 func (w *uiaWorker) ensureStartedLocked() error {
+	if w.closed {
+		return errors.New("UIA worker closed")
+	}
 	if w.cmd != nil && w.cmd.Process != nil && w.cmd.ProcessState == nil {
 		return nil
 	}
