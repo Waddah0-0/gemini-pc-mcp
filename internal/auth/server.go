@@ -729,7 +729,8 @@ func (s *Server) issueAndRespondTokens(w http.ResponseWriter, grantType string, 
 		s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to generate access token")
 		return
 	}
-	if rawRefresh == "" {
+	preserveRefresh := rawRefresh != ""
+	if !preserveRefresh {
 		rawRefresh, err = randomToken(36)
 		if err != nil {
 			s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to generate refresh token")
@@ -756,8 +757,20 @@ func (s *Server) issueAndRespondTokens(w http.ResponseWriter, grantType string, 
 		IssuedAt:   now,
 		ExpiresAt:  now.Add(s.refreshTTL),
 	}
-	if err := s.store.PutTokens(accessRec, refreshRec); err != nil {
-		s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to persist tokens")
+	if preserveRefresh {
+		err = s.store.RefreshTokens(rawRefresh, accessRec, refreshRec)
+	} else {
+		err = s.store.PutTokens(accessRec, refreshRec)
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRefreshTokenInvalid):
+			s.writeTokenError(w, http.StatusBadRequest, grantType, client.ClientID, "invalid_grant", err.Error())
+		case errors.Is(err, ErrClientNotFound):
+			s.writeTokenError(w, http.StatusUnauthorized, grantType, client.ClientID, "invalid_client", err.Error())
+		default:
+			s.writeTokenError(w, http.StatusInternalServerError, grantType, client.ClientID, "server_error", "failed to persist tokens")
+		}
 		return
 	}
 
@@ -1194,7 +1207,7 @@ func (s *Server) writeTokenError(w http.ResponseWriter, status int, grantType, c
 		clientID = ""
 	}
 	fmt.Fprintf(os.Stderr, "[%s] OAUTH /oauth/token -> %d grant_type=%q client_id=%q error=%q\n",
-		time.Now().Format(time.RFC3339), status, grantType, clientID, code)
+		time.Now().Format("15:04:05"), status, grantType, clientID, code)
 	writeOAuthError(w, status, code, desc)
 }
 

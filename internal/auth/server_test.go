@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
@@ -385,6 +387,94 @@ func TestConfidentialClientRefreshPreservesToken(t *testing.T) {
 	}
 }
 
+func TestRefreshTokensRejectsStaleGrant(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"revoke_token", ErrRefreshTokenInvalid},
+		{"revoke_all", ErrRefreshTokenInvalid},
+		{"missing_client", ErrClientNotFound},
+		{"downgraded_client", ErrRefreshTokenInvalid},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, initial, store := newRefreshFlow(t, "client_secret_post")
+			refresh, ok := store.GetRefreshToken(initial.RefreshToken)
+			if !ok {
+				t.Fatal("missing initial refresh token")
+			}
+			access := *refresh
+			access.TokenHash = hashSecret("new-access")
+
+			// Simulate a change after the grant handler read the token.
+			switch tc.name {
+			case "revoke_token":
+				if err := store.RevokeToken(initial.RefreshToken); err != nil {
+					t.Fatal(err)
+				}
+			case "revoke_all":
+				if err := store.RevokeAll(); err != nil {
+					t.Fatal(err)
+				}
+			case "missing_client":
+				store.mu.Lock()
+				delete(store.state.Clients, refresh.ClientID)
+				store.mu.Unlock()
+			case "downgraded_client":
+				client, ok := store.GetClient(refresh.ClientID)
+				if !ok {
+					t.Fatal("missing registered client")
+				}
+				client.ClientSecretHash = ""
+				if err := store.PutClient(client); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := store.RefreshTokens(initial.RefreshToken, &access, refresh); !errors.Is(err, tc.want) {
+				t.Fatalf("RefreshTokens returned %v, want %v", err, tc.want)
+			}
+			if _, ok := store.GetAccessToken("new-access"); ok {
+				t.Fatal("stored access token for rejected grant")
+			}
+			if tc.name == "revoke_token" || tc.name == "revoke_all" {
+				if _, ok := store.GetRefreshToken(initial.RefreshToken); ok {
+					t.Fatal("revoked refresh token was restored")
+				}
+			}
+		})
+	}
+}
+
+func TestConcurrentConfidentialRefreshAndRevoke(t *testing.T) {
+	for i := range 20 {
+		h, form, initial, store := newRefreshFlow(t, "client_secret_post")
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		post := func(path string, values url.Values) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(values.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			w := httptest.NewRecorder()
+			wg.Go(func() {
+				<-start
+				h.ServeHTTP(w, req)
+			})
+			return w
+		}
+		refresh := post("/oauth/token", form)
+		revoke := post("/oauth/revoke", url.Values{"token": {initial.RefreshToken}})
+		close(start)
+		wg.Wait()
+
+		if revoke.Code != http.StatusOK || (refresh.Code != http.StatusOK && refresh.Code != http.StatusBadRequest) {
+			t.Fatalf("iteration %d: revoke status %d, refresh status %d", i, revoke.Code, refresh.Code)
+		}
+		if _, ok := store.GetRefreshToken(initial.RefreshToken); ok {
+			t.Fatalf("iteration %d: revoked refresh token still present", i)
+		}
+		checkTokenError(t, h, form, http.StatusBadRequest, "invalid_grant")
+	}
+}
+
 func TestPublicAndSecretlessClientsRotateRefreshToken(t *testing.T) {
 	for _, tc := range []struct{ name, method string }{
 		{"public_none", "none"},
@@ -449,6 +539,10 @@ func TestTokenErrorLogOmitsSecrets(t *testing.T) {
 		t.Fatal(err)
 	}
 	log := string(data)
+	prefix := regexp.MustCompile(`(?m)^\[\d{2}:\d{2}:\d{2}\] OAUTH /oauth/token ->`)
+	if got := len(prefix.FindAllString(log, -1)); got != 4 {
+		t.Errorf("got %d token error logs with [HH:MM:SS] prefix, want 4", got)
+	}
 	for _, want := range []string{
 		`OAUTH /oauth/token -> 400 grant_type="authorization_code" client_id="" error="invalid_grant"`,
 		`OAUTH /oauth/token -> 400 grant_type="refresh_token" client_id="" error="invalid_grant"`,
