@@ -215,7 +215,7 @@ func linuxLaunchCommand(target, args, workingDir string) (string, []string, erro
 		return "", nil, errors.New("target contains an invalid NUL byte")
 	}
 
-	if strings.Contains(target, "://") {
+	if looksLikeLinuxURI(target) {
 		u, err := url.Parse(target)
 		if err != nil || u.Scheme == "" {
 			return "", nil, fmt.Errorf("invalid URL target %q", target)
@@ -227,7 +227,7 @@ func linuxLaunchCommand(target, args, workingDir string) (string, []string, erro
 				return "", nil, fmt.Errorf("URL target %q must include a host", target)
 			}
 		case "mailto":
-			if u.Opaque == "" && u.Path == "" {
+			if strings.TrimSpace(u.Opaque) == "" && strings.TrimSpace(u.Path) == "" {
 				return "", nil, fmt.Errorf("mailto target %q is empty", target)
 			}
 		case "file":
@@ -272,6 +272,33 @@ func linuxLaunchCommand(target, args, workingDir string) (string, []string, erro
 		return "", nil, fmt.Errorf("parse application arguments: %w", err)
 	}
 	return target, parsedArgs, nil
+}
+
+func looksLikeLinuxURI(target string) bool {
+	if strings.Contains(target, "://") {
+		return true
+	}
+	if filepath.IsAbs(target) || strings.ContainsRune(target, filepath.Separator) {
+		return false
+	}
+	colon := strings.IndexByte(target, ':')
+	if colon <= 0 {
+		return false
+	}
+	scheme := target[:colon]
+	for i := 0; i < len(scheme); i++ {
+		c := scheme[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 {
+			if !isLetter {
+				return false
+			}
+		} else if !isLetter && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *linuxBackend) Notify(ctx context.Context, title, message string) error {

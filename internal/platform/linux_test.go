@@ -357,10 +357,14 @@ func TestLinuxLaunchCommandSecurityAndXdgOpen(t *testing.T) {
 	if err != nil || name != "xdg-open" || !reflect.DeepEqual(argv, []string{"https://example.com"}) {
 		t.Fatalf("https launch = (%q, %#v, %v)", name, argv, err)
 	}
+	name, argv, err = linuxLaunchCommand("mailto:user@example.com", "", "")
+	if err != nil || name != "xdg-open" || !reflect.DeepEqual(argv, []string{"mailto:user@example.com"}) {
+		t.Fatalf("mailto launch = (%q, %#v, %v)", name, argv, err)
+	}
 	if _, _, err := linuxLaunchCommand("https://example.com", "--extra", ""); err == nil {
 		t.Fatal("expected error when passing args with URL")
 	}
-	for _, badURI := range []string{"ssh://evil.example", "smb://host/share", "javascript://alert(1)", "file://evil.example/etc/passwd"} {
+	for _, badURI := range []string{"ssh://evil.example", "smb://host/share", "javascript://alert(1)", "javascript:alert(1)", "data:text/html,hi", "file://evil.example/etc/passwd"} {
 		if _, _, err := linuxLaunchCommand(badURI, "", ""); err == nil {
 			t.Errorf("expected rejection of unsafe URI %q", badURI)
 		}

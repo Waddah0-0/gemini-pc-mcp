@@ -98,7 +98,7 @@ h1 em {white-space:nowrap;font-weight:493;font-variation-settings:"wdth" 107,"op
 @keyframes wrap {0%,100% {opacity:.74} 40%,56% {opacity:0}}
 .film:not([data-position="0"]):hover {opacity:.94}
 /* At rest the outer edge is 89% + 74% / 2 from the reel center.
-   Shift the cropped portion toward each recording’s point of interest. */
+   Shift the cropped portion toward each recording's point of interest. */
 .film {--crop:max(0px, (126% - 50vw) / .74);--subject:23%}
 .film:first-child {--subject:12%}
 .film:nth-child(2) {--subject:29%}
