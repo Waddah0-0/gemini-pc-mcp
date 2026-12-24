@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -158,10 +160,76 @@ func clientIDFromContext(ctx context.Context) string {
 	return "local-stdio"
 }
 
+// summarizeAuditArgs formats tool input arguments for audit logs with sensitive fields redacted.
+func summarizeAuditArgs(raw []byte) string {
+	if len(raw) == 0 || string(raw) == "{}" || string(raw) == "null" {
+		return "{}"
+	}
+	var obj any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return string(raw)
+	}
+	redacted, changed := redactAuditValue(obj)
+	if !changed {
+		return string(raw)
+	}
+	b, err := json.Marshal(redacted)
+	if err != nil {
+		return string(raw)
+	}
+	return string(b)
+}
+
+func redactAuditValue(v any) (any, bool) {
+	switch val := v.(type) {
+	case map[string]any:
+		changed := false
+		for k, fv := range val {
+			low := strings.ToLower(k)
+			switch low {
+			case "text", "content", "old_text", "new_text", "password", "passphrase", "secret", "token":
+				if s, ok := fv.(string); ok && s != "" {
+					val[k] = fmt.Sprintf("[redacted %d bytes]", len(s))
+					changed = true
+				}
+			case "env":
+				if m, ok := fv.(map[string]any); ok && len(m) > 0 {
+					keys := make([]string, 0, len(m))
+					for ek := range m {
+						keys = append(keys, ek)
+					}
+					sort.Strings(keys)
+					val[k] = "[redacted keys: " + strings.Join(keys, ",") + "]"
+					changed = true
+				}
+			default:
+				nv, subChanged := redactAuditValue(fv)
+				if subChanged {
+					val[k] = nv
+					changed = true
+				}
+			}
+		}
+		return val, changed
+	case []any:
+		changed := false
+		for i, elem := range val {
+			nv, subChanged := redactAuditValue(elem)
+			if subChanged {
+				val[i] = nv
+				changed = true
+			}
+		}
+		return val, changed
+	default:
+		return v, false
+	}
+}
+
 // decodeInvoker adapts a typed handler to raw map arguments for Registry dispatch.
 // It mirrors the MCP SDK's typed input path (including JSON Schema validation of required
 // fields) so subcalls dispatched by batch reject invalid arguments the same way direct calls do.
-func decodeInvoker[In any](name string, run func(context.Context, In) (*mcp.CallToolResult, error)) ToolInvoker {
+func decodeInvoker[In any](name string, run func(context.Context, In, []byte) (*mcp.CallToolResult, error)) ToolInvoker {
 	rt := reflect.TypeFor[In]()
 	for rt.Kind() == reflect.Pointer {
 		rt = rt.Elem()
@@ -180,129 +248,33 @@ func decodeInvoker[In any](name string, run func(context.Context, In) (*mcp.Call
 		if schemaErr != nil {
 			return nil, fmt.Errorf("invalid schema for %s: %w", name, schemaErr)
 		}
-		if args == nil {
-			args = map[string]any{}
+		if len(args) == 0 {
+			if resolved != nil {
+				if err := resolved.Validate(map[string]any{}); err != nil {
+					return nil, fmt.Errorf("validating arguments for %s: %w", name, err)
+				}
+			}
+			var zero In
+			return run(ctx, zero, []byte("{}"))
+		}
+		if resolved != nil {
+			if err := resolved.Validate(args); err != nil {
+				return nil, fmt.Errorf("validating arguments for %s: %w", name, err)
+			}
 		}
 		b, err := json.Marshal(args)
 		if err != nil {
 			return nil, fmt.Errorf("encode arguments for %s: %w", name, err)
 		}
-		if resolved != nil {
-			var normalized any
-			if err := json.Unmarshal(b, &normalized); err != nil {
-				return nil, fmt.Errorf("invalid arguments for %s: %w", name, err)
-			}
-			if err := resolved.Validate(normalized); err != nil {
-				return nil, fmt.Errorf("validating arguments for %s: %w", name, err)
-			}
-		}
 		var input In
-		if len(args) > 0 {
-			if err := json.Unmarshal(b, &input); err != nil {
-				return nil, fmt.Errorf("invalid arguments for %s: %w", name, err)
-			}
+		if err := json.Unmarshal(b, &input); err != nil {
+			return nil, fmt.Errorf("invalid arguments for %s: %w", name, err)
 		}
-		return run(ctx, input)
+		return run(ctx, input, b)
 	}
 }
 
-// Register adds a typed MCP tool wrapped with policy enforcement and structured audit logging.
-// It omits outputSchema from tools/list (Gemini never uses it) and still returns both text JSON
-// content and structured content.
-func Register[In, Out any](
-	srv *mcp.Server,
-	deps Dependencies,
-	tool *mcp.Tool,
-	handler func(ctx context.Context, input In) (Out, error),
-) {
-	readOnly := tool.Annotations != nil && tool.Annotations.ReadOnlyHint
-	if deps.Policy != nil && !deps.Policy.ToolAllowed(tool.Name, readOnly) {
-		return
-	}
-
-	invoke := func(ctx context.Context, input In) (*mcp.CallToolResult, error) {
-		start := time.Now()
-		clientID := clientIDFromContext(ctx)
-
-		argsSummary := ""
-		if b, err := json.Marshal(input); err == nil {
-			argsSummary = string(b)
-		}
-
-		if err := deps.Policy.CheckTool(tool.Name, readOnly); err != nil {
-			deps.Policy.RecordAudit(policy.AuditEvent{
-				ClientID:   clientID,
-				Transport:  deps.Transport,
-				Tool:       tool.Name,
-				Args:       argsSummary,
-				DurationMs: time.Since(start).Milliseconds(),
-				OK:         false,
-				Error:      err.Error(),
-			})
-			return nil, err
-		}
-
-		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
-		if cancelErr != nil {
-			deps.Policy.RecordAudit(policy.AuditEvent{
-				ClientID:   clientID,
-				Transport:  deps.Transport,
-				Tool:       tool.Name,
-				Args:       argsSummary,
-				DurationMs: time.Since(start).Milliseconds(),
-				OK:         false,
-				Error:      cancelErr.Error(),
-			})
-			return nil, cancelErr
-		}
-		defer done()
-
-		if deps.OnActivity != nil {
-			deps.OnActivity(tool.Name, activityLabel(ctx, tool))
-		}
-
-		out, err := handler(callCtx, input)
-		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
-			err = ErrUserCancelled
-		}
-		ev := policy.AuditEvent{
-			ClientID:   clientID,
-			Transport:  deps.Transport,
-			Tool:       tool.Name,
-			Args:       argsSummary,
-			DurationMs: time.Since(start).Milliseconds(),
-			OK:         err == nil,
-		}
-		if err != nil {
-			ev.Error = err.Error()
-		}
-		deps.Policy.RecordAudit(ev)
-		if err != nil {
-			return nil, err
-		}
-
-		b, err := json.Marshal(out)
-		if err != nil {
-			return nil, fmt.Errorf("marshaling output: %w", err)
-		}
-		return &mcp.CallToolResult{
-			Content:           []mcp.Content{&mcp.TextContent{Text: string(b)}},
-			StructuredContent: json.RawMessage(b),
-		}, nil
-	}
-
-	deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invoke))
-
-	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
-		ctx = attachSessionClient(ctx, req)
-		res, err := invoke(ctx, input)
-		return res, nil, err
-	})
-}
-
-// RegisterRaw adds a typed MCP tool that returns a full *mcp.CallToolResult (e.g. ImageContent + TextContent),
-// still wrapped with policy enforcement, kill-switch, rate limiting, and audit logging.
-func RegisterRaw[In any](
+func registerTool[In any](
 	srv *mcp.Server,
 	deps Dependencies,
 	tool *mcp.Tool,
@@ -313,31 +285,41 @@ func RegisterRaw[In any](
 		return
 	}
 
-	invoke := func(ctx context.Context, input In) (*mcp.CallToolResult, error) {
+	recordAudit := func(ev policy.AuditEvent) {
+		if deps.Policy != nil {
+			deps.Policy.RecordAudit(ev)
+		}
+	}
+
+	invokeWithRaw := func(ctx context.Context, input In, rawArgs []byte) (*mcp.CallToolResult, error) {
 		start := time.Now()
 		clientID := clientIDFromContext(ctx)
 
-		argsSummary := ""
-		if b, err := json.Marshal(input); err == nil {
-			argsSummary = string(b)
+		if rawArgs == nil {
+			if b, err := json.Marshal(input); err == nil {
+				rawArgs = b
+			}
 		}
+		argsSummary := summarizeAuditArgs(rawArgs)
 
-		if err := deps.Policy.CheckTool(tool.Name, readOnly); err != nil {
-			deps.Policy.RecordAudit(policy.AuditEvent{
-				ClientID:   clientID,
-				Transport:  deps.Transport,
-				Tool:       tool.Name,
-				Args:       argsSummary,
-				DurationMs: time.Since(start).Milliseconds(),
-				OK:         false,
-				Error:      err.Error(),
-			})
-			return nil, err
+		if deps.Policy != nil {
+			if err := deps.Policy.CheckTool(tool.Name, readOnly); err != nil {
+				recordAudit(policy.AuditEvent{
+					ClientID:   clientID,
+					Transport:  deps.Transport,
+					Tool:       tool.Name,
+					Args:       argsSummary,
+					DurationMs: time.Since(start).Milliseconds(),
+					OK:         false,
+					Error:      err.Error(),
+				})
+				return nil, err
+			}
 		}
 
 		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
 		if cancelErr != nil {
-			deps.Policy.RecordAudit(policy.AuditEvent{
+			recordAudit(policy.AuditEvent{
 				ClientID:   clientID,
 				Transport:  deps.Transport,
 				Tool:       tool.Name,
@@ -369,16 +351,123 @@ func RegisterRaw[In any](
 		if err != nil {
 			ev.Error = err.Error()
 		}
-		deps.Policy.RecordAudit(ev)
+		recordAudit(ev)
 		return res, err
 	}
 
-	deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invoke))
+	if tool.Name != "batch" && tool.Name != "batch_read" {
+		deps.Registry.add(tool.Name, readOnly, decodeInvoker(tool.Name, invokeWithRaw))
+	}
 
 	mcp.AddTool(srv, stripDuplicateTitle(tool), func(ctx context.Context, req *mcp.CallToolRequest, input In) (*mcp.CallToolResult, any, error) {
 		ctx = attachSessionClient(ctx, req)
-		res, err := invoke(ctx, input)
+		res, err := invokeWithRaw(ctx, input, nil)
 		return res, nil, err
+	})
+}
+
+// Register adds a typed MCP tool wrapped with policy enforcement and structured audit logging.
+// It omits outputSchema from tools/list (Gemini never uses it) and still returns both text JSON
+// content and structured content.
+func Register[In, Out any](
+	srv *mcp.Server,
+	deps Dependencies,
+	tool *mcp.Tool,
+	handler func(ctx context.Context, input In) (Out, error),
+) {
+	registerTool(srv, deps, tool, func(ctx context.Context, input In) (*mcp.CallToolResult, error) {
+		out, err := handler(ctx, input)
+		if err != nil {
+			return nil, err
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			return nil, fmt.Errorf("marshaling output: %w", err)
+		}
+		return &mcp.CallToolResult{
+			Content:           []mcp.Content{&mcp.TextContent{Text: string(b)}},
+			StructuredContent: json.RawMessage(b),
+		}, nil
+	})
+}
+
+// RegisterRaw adds a typed MCP tool that returns a full *mcp.CallToolResult (e.g. ImageContent + TextContent),
+// still wrapped with policy enforcement, kill-switch, rate limiting, and audit logging.
+func RegisterRaw[In any](
+	srv *mcp.Server,
+	deps Dependencies,
+	tool *mcp.Tool,
+	handler func(ctx context.Context, input In) (*mcp.CallToolResult, error),
+) {
+	registerTool(srv, deps, tool, handler)
+}
+
+// RegisterResource adds a read-only MCP resource wrapped with policy enforcement
+// (checking both policyName and pairedTool), user cancellation, and audit logging.
+// If either policyName or pairedTool is statically disabled, the resource is not advertised.
+func RegisterResource(
+	srv *mcp.Server,
+	deps Dependencies,
+	res *mcp.Resource,
+	policyName string,
+	pairedTool string,
+	handler func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error),
+) {
+	if deps.Policy != nil {
+		if !deps.Policy.ToolAllowed(policyName, true) {
+			return
+		}
+		if pairedTool != "" && !deps.Policy.ToolAllowed(pairedTool, true) {
+			return
+		}
+	}
+
+	srv.AddResource(res, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
+		start := time.Now()
+		clientID := clientIDFromContext(ctx)
+		uri := res.URI
+		if req != nil && req.Params != nil && req.Params.URI != "" {
+			uri = req.Params.URI
+		}
+
+		recordAudit := func(err error) {
+			if deps.Policy == nil {
+				return
+			}
+			ev := policy.AuditEvent{
+				ClientID:   clientID,
+				Transport:  deps.Transport,
+				Tool:       policyName,
+				Args:       uri,
+				DurationMs: time.Since(start).Milliseconds(),
+				OK:         err == nil,
+			}
+			if err != nil {
+				ev.Error = err.Error()
+			}
+			deps.Policy.RecordAudit(ev)
+		}
+
+		if deps.Policy != nil {
+			if err := deps.Policy.CheckTool(policyName, true); err != nil {
+				recordAudit(err)
+				return nil, err
+			}
+		}
+
+		callCtx, done, cancelErr := deps.Cancel.Begin(ctx)
+		if cancelErr != nil {
+			recordAudit(cancelErr)
+			return nil, cancelErr
+		}
+		defer done()
+
+		out, err := handler(callCtx, req)
+		if err != nil && callCtx.Err() != nil && ctx.Err() == nil {
+			err = ErrUserCancelled
+		}
+		recordAudit(err)
+		return out, err
 	})
 }
 

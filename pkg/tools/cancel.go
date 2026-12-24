@@ -94,6 +94,18 @@ func (c *CancelController) HasActive() bool {
 }
 
 type sessionClientNameKey struct{}
+type readOnlyBatchKey struct{}
+
+// WithReadOnlyBatch marks ctx as executing inside a batch_read meta-tool call.
+func WithReadOnlyBatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, readOnlyBatchKey{}, true)
+}
+
+// IsReadOnlyBatch reports whether ctx is executing inside a batch_read meta-tool call.
+func IsReadOnlyBatch(ctx context.Context) bool {
+	v, _ := ctx.Value(readOnlyBatchKey{}).(bool)
+	return v
+}
 
 // WithSessionClientName attaches an MCP session ClientInfo.Name to ctx (used by stdio/stateful sessions).
 func WithSessionClientName(ctx context.Context, name string) context.Context {
