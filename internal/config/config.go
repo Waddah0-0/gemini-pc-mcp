@@ -1,10 +1,16 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
+	"net"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -102,8 +108,10 @@ type PolicyConfig struct {
 
 // DataDir returns the platform-appropriate application data directory.
 func DataDir() (string, error) {
-	if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
-		return filepath.Join(localAppData, AppName), nil
+	if runtime.GOOS == "windows" {
+		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
+			return filepath.Join(localAppData, AppName), nil
+		}
 	}
 	cfgDir, err := os.UserConfigDir()
 	if err != nil {
@@ -155,10 +163,12 @@ func DefaultConfig() *Config {
 }
 
 // Load reads configuration from path (if it exists), applies defaults and env overrides, and validates it.
+// When path is explicitly specified and does not exist, Load returns an error instead of falling back to defaults.
 func Load(path string) (*Config, error) {
 	cfg := DefaultConfig()
 
-	if path == "" {
+	explicitPath := strings.TrimSpace(path) != ""
+	if !explicitPath {
 		defaultPath, err := DefaultConfigPath()
 		if err == nil {
 			if _, statErr := os.Stat(defaultPath); statErr == nil {
@@ -170,17 +180,21 @@ func Load(path string) (*Config, error) {
 	if path != "" {
 		data, err := os.ReadFile(path)
 		if err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			if explicitPath || !errors.Is(err, os.ErrNotExist) {
 				return nil, fmt.Errorf("read config %q: %w", path, err)
 			}
-		} else {
-			if err := yaml.Unmarshal(data, cfg); err != nil {
+		} else if len(bytes.TrimSpace(data)) > 0 {
+			dec := yaml.NewDecoder(bytes.NewReader(data))
+			dec.KnownFields(true)
+			if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 				return nil, fmt.Errorf("parse config %q: %w", path, err)
 			}
 		}
 	}
 
-	cfg.applyEnvOverrides()
+	if err := cfg.applyEnvOverrides(); err != nil {
+		return nil, err
+	}
 	cfg.applyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -203,14 +217,16 @@ func Save(path string, cfg *Config) error {
 	return nil
 }
 
-func (c *Config) applyEnvOverrides() {
+func (c *Config) applyEnvOverrides() error {
 	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_HOST")); v != "" {
 		c.Server.Host = v
 	}
 	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PORT")); v != "" {
-		if p, err := strconv.Atoi(v); err == nil {
-			c.Server.Port = p
+		p, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid GEMINI_PC_MCP_PORT %q: must be an integer", v)
 		}
+		c.Server.Port = p
 	}
 	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PUBLIC_URL")); v != "" {
 		c.Server.PublicURL = v
@@ -224,9 +240,11 @@ func (c *Config) applyEnvOverrides() {
 	if v := strings.TrimSpace(os.Getenv("GEMINI_PC_MCP_PROFILE")); v != "" {
 		c.Policy.Profile = v
 	}
+	return nil
 }
 
 func (c *Config) applyDefaults() {
+	c.Server.Host = strings.TrimSpace(c.Server.Host)
 	if c.Server.Host == "" {
 		c.Server.Host = "127.0.0.1"
 	}
@@ -234,6 +252,7 @@ func (c *Config) applyDefaults() {
 		c.Server.Port = 8765
 	}
 	c.Server.PublicURL = strings.TrimRight(strings.TrimSpace(c.Server.PublicURL), "/")
+	c.Tunnel.NgrokDomain = strings.TrimSpace(c.Tunnel.NgrokDomain)
 	if c.Tunnel.Provider == "" {
 		c.Tunnel.Provider = "none"
 	}
@@ -264,7 +283,7 @@ func (c *Config) applyDefaults() {
 	}
 	c.UI.OverlayMode = strings.ToLower(strings.TrimSpace(c.UI.OverlayMode))
 	if c.UI.BorderColor == "" {
-		c.UI.BorderColor = "#4285F4"
+		c.UI.BorderColor = "#1D6BF3"
 	}
 	if c.UI.BorderThickness <= 0 {
 		c.UI.BorderThickness = 10
@@ -274,15 +293,42 @@ func (c *Config) applyDefaults() {
 	}
 }
 
+var ngrokDomainRx = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$`)
+
+func isLoopbackHost(raw string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "[]"))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
 // Validate checks configuration values for safety and correctness.
 func (c *Config) Validate() error {
+	if !isLoopbackHost(c.Server.Host) {
+		return fmt.Errorf("invalid server.host %q: must be a loopback address (127.0.0.1, localhost, or ::1)", c.Server.Host)
+	}
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("invalid server.port %d: must be 1-65535", c.Server.Port)
+	}
+	if c.Server.PublicURL != "" {
+		u, err := url.Parse(c.Server.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			return fmt.Errorf("invalid server.public_url %q: must be a clean http(s) base URL", c.Server.PublicURL)
+		}
 	}
 	switch c.Tunnel.Provider {
 	case "none", "ngrok", "cloudflared", "tailscale":
 	default:
 		return fmt.Errorf("invalid tunnel.provider %q: must be none, ngrok, cloudflared, or tailscale", c.Tunnel.Provider)
+	}
+	if c.Tunnel.NgrokDomain != "" {
+		if len(c.Tunnel.NgrokDomain) > 253 || !ngrokDomainRx.MatchString(c.Tunnel.NgrokDomain) {
+			return fmt.Errorf("invalid tunnel.ngrok_domain %q: must be a valid hostname", c.Tunnel.NgrokDomain)
+		}
 	}
 	switch c.Policy.Profile {
 	case ProfileFull, ProfileBalanced, ProfileReadOnly:
@@ -324,7 +370,8 @@ func (c *Config) RefreshTokenDuration() (time.Duration, error) {
 	return d, nil
 }
 
-// ListenAddr returns host:port.
+// ListenAddr returns host:port properly formatted for IPv4, hostnames, and IPv6.
 func (c *Config) ListenAddr() string {
-	return fmt.Sprintf("%s:%d", c.Server.Host, c.Server.Port)
+	host := strings.Trim(strings.TrimSpace(c.Server.Host), "[]")
+	return net.JoinHostPort(host, strconv.Itoa(c.Server.Port))
 }

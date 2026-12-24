@@ -13,8 +13,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/auth"
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
@@ -92,11 +95,18 @@ func cmdStart(args []string) error {
 	ngrokDomain := fs.String("ngrok-domain", "", "Optional static ngrok domain")
 	publicURL := fs.String("public-url", "", "External HTTPS base URL (when using your own tunnel/proxy)")
 	profile := fs.String("profile", "", "Permission profile: full, balanced, or readonly")
-	passphrase := fs.String("passphrase", "", "Optional consent passphrase (overrides random Pairing PIN)")
+	passphrase := fs.String("passphrase", "", "Optional consent passphrase (overrides random Pairing PIN; prefer GEMINI_PC_MCP_PASSPHRASE or config.yaml to avoid CLI exposure)")
 	noOverlay := fs.Bool("no-overlay", false, "Disable the glowing screen-edge overlay while Gemini controls your PC")
 	noSmoothMouse := fs.Bool("no-smooth-mouse", false, "Disable smooth eased mouse animation (teleport cursor instantly)")
 	enableTray := fs.Bool("tray", false, "Show system tray controls when supported by the platform")
 	_ = fs.Parse(args)
+
+	portFlagSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			portFlagSet = true
+		}
+	})
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
@@ -105,7 +115,7 @@ func cmdStart(args []string) error {
 	if *host != "" {
 		cfg.Server.Host = *host
 	}
-	if *port > 0 {
+	if portFlagSet {
 		cfg.Server.Port = *port
 	}
 	if *tunnelProv != "" {
@@ -168,29 +178,32 @@ func cmdStart(args []string) error {
 	defer stop()
 
 	mode := strings.ToLower(strings.TrimSpace(*transport))
-	mcpSrv := server.NewMCPServer(tools.Dependencies{
-		Policy:    pol,
-		Platform:  plat,
-		Transport: mode,
-		PublicURL: cfg.Server.PublicURL,
-		Cancel:    cancelCtrl,
-		OnActivity: func(toolName, label string) {
-			if toolName == "notify" {
-				// Notifications typically signal the end of a task; drop the border right away.
-				ov.Hide()
-				return
-			}
-			if cfg.UI.OverlayMode == "all" || tools.IsGUITool(toolName) {
-				ov.Pulse(label)
-			} else {
-				// Keep an already-active GUI overlay alive across mid-task shell/window lookups,
-				// while keeping pure background tasks completely invisible.
-				ov.Extend(label)
-			}
-		},
-	})
+	buildMCPServer := func(pubURL string) *mcp.Server {
+		return server.NewMCPServer(tools.Dependencies{
+			Policy:    pol,
+			Platform:  plat,
+			Transport: mode,
+			PublicURL: pubURL,
+			Cancel:    cancelCtrl,
+			OnActivity: func(toolName, label string) {
+				if toolName == "notify" {
+					// Notifications typically signal the end of a task; drop the border right away.
+					ov.Hide()
+					return
+				}
+				if cfg.UI.OverlayMode == "all" || tools.IsGUITool(toolName) {
+					ov.Pulse(label)
+				} else {
+					// Keep an already-active GUI overlay alive across mid-task shell/window lookups,
+					// while keeping pure background tasks completely invisible.
+					ov.Extend(label)
+				}
+			},
+		})
+	}
 
 	if mode == "stdio" {
+		mcpSrv := buildMCPServer(cfg.Server.PublicURL)
 		if w, ok := plat.(interface{ Warmup() }); ok {
 			w.Warmup()
 		}
@@ -226,9 +239,12 @@ func cmdStart(args []string) error {
 		w.Warmup()
 	}
 
+	liveHandler := &swappableHandler{}
 	httpSrv := &http.Server{
-		Handler:           server.NewHTTPHandler(mcpSrv, authSrv, pol),
+		Handler:           liveHandler,
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	errCh := make(chan error, 1)
@@ -238,7 +254,6 @@ func cmdStart(args []string) error {
 		}
 	}()
 
-	var activeTunnel tunnel.Tunnel
 	if cfg.Tunnel.Provider != "none" {
 		fmt.Printf("Starting %s tunnel to %s...\n", cfg.Tunnel.Provider, ln.Addr().String())
 		t, tErr := tunnel.Start(ctx, tunnel.Options{
@@ -250,12 +265,17 @@ func cmdStart(args []string) error {
 			_ = httpSrv.Close()
 			return tErr
 		}
-		activeTunnel = t
-		defer activeTunnel.Close()
+		defer t.Close()
 		if cfg.Server.PublicURL == "" && t.PublicURL() != "" {
+			cfg.Server.PublicURL = t.PublicURL()
 			authSrv.SetPublicURL(t.PublicURL())
 		}
 	}
+
+	// Construct the MCP server after tunnel discovery so Implementation.Icons
+	// includes the live HTTPS /icon.png and /icon.svg URLs.
+	mcpSrv := buildMCPServer(authSrv.PublicURL())
+	liveHandler.Set(server.NewHTTPHandler(mcpSrv, authSrv, pol))
 
 	printBanner(cfg, ln.Addr().String(), authSrv)
 
@@ -296,10 +316,30 @@ func cmdStart(args []string) error {
 		fmt.Println("\nShutting down gemini-pc-mcp...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		return httpSrv.Shutdown(shutdownCtx)
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			_ = httpSrv.Close()
+			return err
+		}
+		return nil
 	case serveErr := <-errCh:
 		return serveErr
 	}
+}
+
+type swappableHandler struct {
+	h atomic.Pointer[http.Handler]
+}
+
+func (s *swappableHandler) Set(h http.Handler) {
+	s.h.Store(&h)
+}
+
+func (s *swappableHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if p := s.h.Load(); p != nil {
+		(*p).ServeHTTP(w, r)
+		return
+	}
+	http.Error(w, "server starting", http.StatusServiceUnavailable)
 }
 
 func printBanner(cfg *config.Config, listenAddr string, authSrv *auth.Server) {
@@ -368,6 +408,7 @@ func cmdDoctor(args []string) error {
 	fmt.Println("────────────────────────────────────────")
 
 	plat := platform.New()
+	defer plat.Close()
 	if err := plat.InitDPI(); err != nil {
 		if runtime.GOOS == "linux" {
 			fmt.Printf("[WARN] X11 desktop session: %v\n", err)
@@ -435,7 +476,55 @@ func cmdDoctor(args []string) error {
 	return nil
 }
 
-func cmdRevoke(_ []string) error {
+func revokeViaRunningDaemon(listenAddr string) (handled bool, err error) {
+	client := &http.Client{Timeout: 2 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, "http://"+listenAddr+"/api/revoke", nil)
+	if err != nil {
+		return false, nil
+	}
+	req.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return true, fmt.Errorf("running daemon returned HTTP %d on /api/revoke", resp.StatusCode)
+	}
+	return true, nil
+}
+
+func cmdRevoke(args []string) error {
+	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "Path to config.yaml")
+	host := fs.String("host", "", "Local bind host of running daemon (default from config)")
+	port := fs.Int("port", 0, "Local listen port of running daemon (default from config)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		if *cfgPath != "" {
+			return err
+		}
+		cfg = config.DefaultConfig()
+	}
+	if *host != "" {
+		cfg.Server.Host = *host
+	}
+	if *port > 0 {
+		cfg.Server.Port = *port
+	}
+
+	if handled, err := revokeViaRunningDaemon(cfg.ListenAddr()); handled {
+		if err != nil {
+			return err
+		}
+		fmt.Println("All OAuth tokens and dynamically registered clients have been revoked (active daemon updated).")
+		return nil
+	}
+
 	dir, err := config.DataDir()
 	if err != nil {
 		return err
