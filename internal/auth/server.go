@@ -12,7 +12,9 @@ import (
 	"html/template"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
@@ -21,12 +23,24 @@ import (
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
+	"golang.org/x/time/rate"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
 )
 
 const (
 	DefaultScope = "pc:control"
+
+	// Server-wide brute-force protection for the pairing PIN gate.
+	// After maxPINFailures wrong guesses across any authorization requests,
+	// pairing locks for pinLockoutPeriod, pending nonces are cleared, and
+	// auto-generated 6-digit PINs rotate to a fresh random value.
+	maxPINFailures   = 5
+	pinLockoutPeriod = 5 * time.Minute
+
+	maxPendingAuth  = 256
+	maxAuthCodes    = 256
+	maxOAuthBodyLen = 32 * 1024
 )
 
 type pendingAuth struct {
@@ -40,6 +54,7 @@ type pendingAuth struct {
 	Resource      string
 	ExpiresAt     time.Time
 	FailedTries   int
+	CIMDClient    *Client // persisted to Store only after PIN approval succeeds
 }
 
 type authCode struct {
@@ -70,13 +85,18 @@ type Server struct {
 	refreshTTL    time.Duration
 	store         *Store
 	httpClient    *http.Client
+	dcrLimiter    *rate.Limiter
+	authLimiter   *rate.Limiter
+	revokeLimiter *rate.Limiter
 
-	mu            sync.RWMutex
-	publicURL     string
-	pairingSecret string
-	isPassphrase  bool
-	pending       map[string]*pendingAuth
-	codes         map[string]*authCode
+	mu             sync.RWMutex
+	publicURL      string
+	pairingSecret  string
+	isPassphrase   bool
+	pending        map[string]*pendingAuth
+	codes          map[string]*authCode
+	pinFails       int
+	pinLockedUntil time.Time
 }
 
 // NewServer creates an embedded OAuth 2.1 server ready to serve MCP clients.
@@ -106,7 +126,7 @@ func NewServer(opts Options) (*Server, error) {
 
 	httpClient := opts.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 5 * time.Second}
+		httpClient = newSafeCIMDHTTPClient()
 	}
 
 	s := &Server{
@@ -116,6 +136,9 @@ func NewServer(opts Options) (*Server, error) {
 		refreshTTL:    refreshTTL,
 		store:         opts.Store,
 		httpClient:    httpClient,
+		dcrLimiter:    rate.NewLimiter(rate.Every(6*time.Second), 10),
+		authLimiter:   rate.NewLimiter(rate.Every(2*time.Second), 15),
+		revokeLimiter: rate.NewLimiter(rate.Every(2*time.Second), 15),
 		publicURL:     strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
 		pairingSecret: secret,
 		isPassphrase:  isPass,
@@ -184,6 +207,8 @@ func (s *Server) Store() *Store {
 }
 
 // BaseURL resolves the canonical external URL for the current request.
+// When PublicURL is unset, it derives the URL strictly from r.Host and r.TLS
+// without trusting unauthenticated X-Forwarded-* headers.
 func (s *Server) BaseURL(r *http.Request) string {
 	if u := s.PublicURL(); u != "" {
 		return u
@@ -192,14 +217,7 @@ func (s *Server) BaseURL(r *http.Request) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	if proto := r.Header.Get("X-Forwarded-Proto"); proto != "" {
-		scheme = strings.TrimSpace(strings.Split(proto, ",")[0])
-	}
-	host := r.Host
-	if fwdHost := r.Header.Get("X-Forwarded-Host"); fwdHost != "" {
-		host = strings.TrimSpace(strings.Split(fwdHost, ",")[0])
-	}
-	return fmt.Sprintf("%s://%s", scheme, host)
+	return fmt.Sprintf("%s://%s", scheme, r.Host)
 }
 
 // RegisterRoutes mounts all OAuth 2.1 and well-known discovery endpoints on mux.
@@ -342,6 +360,10 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.dcrLimiter != nil && !s.dcrLimiter.Allow() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many client registration requests")
+		return
+	}
 
 	var req dcrRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
@@ -432,6 +454,18 @@ func (s *Server) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
+	if s.authLimiter != nil && !s.authLimiter.Allow() {
+		http.Error(w, "too many authorization requests; try again shortly", http.StatusTooManyRequests)
+		return
+	}
+	s.mu.RLock()
+	locked := time.Now().Before(s.pinLockedUntil)
+	s.mu.RUnlock()
+	if locked {
+		http.Error(w, "pairing is temporarily locked after too many invalid PIN attempts; try again later", http.StatusTooManyRequests)
+		return
+	}
+
 	q := r.URL.Query()
 	responseType := q.Get("response_type")
 	clientID := strings.TrimSpace(q.Get("client_id"))
@@ -497,9 +531,24 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 		Resource:      resource,
 		ExpiresAt:     time.Now().Add(5 * time.Minute),
 	}
+	if client.Source == "cimd" {
+		if _, stored := s.store.GetClient(client.ClientID); !stored {
+			pa.CIMDClient = client
+		}
+	}
 
 	s.mu.Lock()
+	if time.Now().Before(s.pinLockedUntil) {
+		s.mu.Unlock()
+		http.Error(w, "pairing is temporarily locked after too many invalid PIN attempts; try again later", http.StatusTooManyRequests)
+		return
+	}
 	s.prunePendingLocked()
+	if len(s.pending) >= maxPendingAuth {
+		s.mu.Unlock()
+		http.Error(w, "too many pending authorization requests; try again later", http.StatusTooManyRequests)
+		return
+	}
 	s.pending[nonce] = pa
 	s.mu.Unlock()
 
@@ -507,6 +556,7 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthBodyLen)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
 		return
@@ -530,12 +580,38 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	now := time.Now()
+	if now.Before(s.pinLockedUntil) {
+		delete(s.pending, nonce)
+		s.mu.Unlock()
+		redirectWithError(w, r, pa.RedirectURI, pa.State, s.BaseURL(r), "access_denied", "too many invalid pairing PIN attempts")
+		return
+	}
+
 	expected := normalizePIN(s.pairingSecret, s.isPassphrase)
 	provided := normalizePIN(pinInput, s.isPassphrase)
 	match := len(expected) > 0 && subtle.ConstantTimeCompare([]byte(expected), []byte(provided)) == 1
 	if !match {
 		pa.FailedTries++
-		if pa.FailedTries >= 5 {
+		s.pinFails++
+		remaining := maxPINFailures - s.pinFails
+		locked := false
+		if s.pinFails >= maxPINFailures {
+			s.pinLockedUntil = now.Add(pinLockoutPeriod)
+			s.pinFails = 0
+			clear(s.pending)
+			locked = true
+			rotatedNote := ""
+			if !s.isPassphrase {
+				if newPIN, err := generatePairingPIN(); err == nil {
+					s.pairingSecret = newPIN
+					rotatedNote = " (pairing PIN rotated)"
+				}
+			}
+			fmt.Fprintf(os.Stderr, "[%s] SECURITY: pairing locked for %s after %d invalid PIN attempts%s\n",
+				now.Format("15:04:05"), pinLockoutPeriod, maxPINFailures, rotatedNote)
+		}
+		if locked || pa.FailedTries >= maxPINFailures {
 			delete(s.pending, nonce)
 			s.mu.Unlock()
 			time.Sleep(500 * time.Millisecond)
@@ -544,11 +620,18 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		}
 		s.mu.Unlock()
 		time.Sleep(500 * time.Millisecond)
-		s.renderConsentPage(w, pa, fmt.Sprintf("Invalid Pairing PIN / Passphrase (%d attempts left).", 5-pa.FailedTries))
+		s.renderConsentPage(w, pa, fmt.Sprintf("Invalid Pairing PIN / Passphrase (%d attempts left).", remaining))
 		return
 	}
 
+	s.pinFails = 0
 	delete(s.pending, nonce)
+	s.pruneCodesLocked()
+	if len(s.codes) >= maxAuthCodes {
+		s.mu.Unlock()
+		http.Error(w, "too many active authorization codes; try again later", http.StatusTooManyRequests)
+		return
+	}
 	codeStr, err := randomToken(32)
 	if err != nil {
 		s.mu.Unlock()
@@ -566,6 +649,16 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		ExpiresAt:     time.Now().Add(2 * time.Minute),
 	}
 	s.mu.Unlock()
+
+	if pa.CIMDClient != nil {
+		if err := s.store.PutClient(pa.CIMDClient); err != nil {
+			s.mu.Lock()
+			delete(s.codes, codeStr)
+			s.mu.Unlock()
+			http.Error(w, "failed to persist client", http.StatusInternalServerError)
+			return
+		}
+	}
 
 	u, err := url.Parse(pa.RedirectURI)
 	if err != nil {
@@ -802,6 +895,10 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if s.revokeLimiter != nil && !s.revokeLimiter.Allow() {
+		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many token revocation requests")
+		return
+	}
 	params, err := parseTokenParams(r)
 	if err == nil {
 		if tok := strings.TrimSpace(params.Get("token")); tok != "" {
@@ -855,6 +952,11 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 	if len(doc.RedirectURIs) == 0 {
 		return nil, errors.New("CIMD metadata missing redirect_uris")
 	}
+	for _, ru := range doc.RedirectURIs {
+		if !isValidRedirectURI(ru) {
+			return nil, errors.New("CIMD metadata contains invalid redirect_uri")
+		}
+	}
 	name := doc.ClientName
 	if name == "" {
 		name = u.Host
@@ -867,8 +969,63 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 		CreatedAt:               time.Now().UTC(),
 		Source:                  "cimd",
 	}
-	_ = s.store.PutClient(c)
 	return c, nil
+}
+
+var (
+	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
+)
+
+func isPublicGlobalIP(ip net.IP) bool {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
+		addr.IsUnspecified() || cgnatPrefix.Contains(addr) || nat64Prefix.Contains(addr) {
+		return false
+	}
+	return true
+}
+
+func newSafeCIMDHTTPClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+			if err != nil || len(ips) == 0 {
+				return nil, fmt.Errorf("resolve CIMD host %q: %w", host, err)
+			}
+			for _, ipAddr := range ips {
+				if !isPublicGlobalIP(ipAddr.IP) {
+					return nil, fmt.Errorf("CIMD host %q resolved to non-public address", host)
+				}
+			}
+			var lastErr error
+			for _, ipAddr := range ips {
+				conn, dialErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipAddr.IP.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
+		},
+	}
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 func (s *Server) isRedirectAllowed(c *Client, redirectURI string) bool {
@@ -1126,7 +1283,7 @@ func parseTokenParams(r *http.Request) (url.Values, error) {
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") {
 		var raw map[string]any
-		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&raw); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, maxOAuthBodyLen)).Decode(&raw); err != nil {
 			return nil, errors.New("invalid JSON body")
 		}
 		vals := url.Values{}
@@ -1137,6 +1294,7 @@ func parseTokenParams(r *http.Request) (url.Values, error) {
 		}
 		return vals, nil
 	}
+	r.Body = http.MaxBytesReader(nil, r.Body, maxOAuthBodyLen)
 	if err := r.ParseForm(); err != nil {
 		return nil, errors.New("invalid form body")
 	}
@@ -1145,7 +1303,7 @@ func parseTokenParams(r *http.Request) (url.Values, error) {
 
 func isValidRedirectURI(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" {
+	if err != nil || u.Scheme == "" || u.Fragment != "" {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)

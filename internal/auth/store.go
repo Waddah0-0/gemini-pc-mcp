@@ -134,9 +134,48 @@ func (s *Store) pruneExpiredLocked() {
 	}
 }
 
+const maxDynamicClients = 64
+
 func (s *Store) PutClient(c *Client) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, exists := s.state.Clients[c.ClientID]; !exists && c.Source != "static" {
+		s.pruneExpiredLocked()
+		dynamicCount := 0
+		for _, existing := range s.state.Clients {
+			if existing != nil && existing.Source != "static" {
+				dynamicCount++
+			}
+		}
+		if dynamicCount >= maxDynamicClients {
+			// Evict the oldest dynamic client that has no active access or refresh tokens.
+			activeClients := make(map[string]struct{})
+			for _, t := range s.state.AccessTokens {
+				activeClients[t.ClientID] = struct{}{}
+			}
+			for _, t := range s.state.RefreshTokens {
+				activeClients[t.ClientID] = struct{}{}
+			}
+			var oldestID string
+			var oldestAt time.Time
+			for id, existing := range s.state.Clients {
+				if existing == nil || existing.Source == "static" {
+					continue
+				}
+				if _, busy := activeClients[id]; busy {
+					continue
+				}
+				if oldestID == "" || existing.CreatedAt.Before(oldestAt) {
+					oldestID = id
+					oldestAt = existing.CreatedAt
+				}
+			}
+			if oldestID == "" {
+				return errors.New("maximum number of registered OAuth clients reached")
+			}
+			delete(s.state.Clients, oldestID)
+		}
+	}
 	cp := *c
 	s.state.Clients[c.ClientID] = &cp
 	return s.saveLocked()

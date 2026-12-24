@@ -6,7 +6,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/config"
 )
@@ -579,5 +582,166 @@ func TestRefreshGrantValidatesBeforeConsuming(t *testing.T) {
 			form.Set(tc.field, original)
 			exchangeTokens(t, h, form)
 		})
+	}
+}
+
+func TestPairingPINBudgetIsGlobalAndRotates(t *testing.T) {
+	const base = "https://server.example"
+	const redirect = "https://client.example/callback"
+	store, err := NewStore("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := NewServer(Options{
+		Config: config.DefaultConfig().Auth, PolicyProfile: config.ProfileFull,
+		Store: store, PublicURL: base,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	s.RegisterRoutes(mux)
+
+	body, err := json.Marshal(dcrRequest{RedirectURIs: []string{redirect}, TokenEndpointAuthMethod: "none"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := serveOAuth(t, mux, req, http.StatusCreated)
+	var client dcrResponse
+	if err := json.NewDecoder(w.Body).Decode(&client); err != nil {
+		t.Fatal(err)
+	}
+
+	const verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte(verifier))
+	authorize := "/oauth/authorize?" + url.Values{
+		"response_type": {"code"}, "client_id": {client.ClientID}, "redirect_uri": {redirect},
+		"code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])},
+		"resource": {base + "/mcp"}, "state": {"bf"},
+	}.Encode()
+
+	newNonce := func() string {
+		w := serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, authorize, nil), http.StatusOK)
+		match := regexp.MustCompile(`name="nonce" value="([^"]+)"`).FindStringSubmatch(w.Body.String())
+		if len(match) != 2 {
+			t.Fatal("missing consent nonce")
+		}
+		return match[1]
+	}
+
+	origPIN, isPass := s.PairingSecret()
+	if isPass {
+		t.Fatal("expected random pairing PIN")
+	}
+	wrong := "000000"
+	if normalizePIN(origPIN, false) == wrong {
+		wrong = "111111"
+	}
+
+	// Mint two pending requests up front; exhaust the global 5-guess budget across them.
+	first, second := newNonce(), newNonce()
+	for i := 0; i < 4; i++ {
+		postOAuth(t, mux, "/oauth/authorize", url.Values{
+			"nonce": {first}, "decision": {"approve"}, "pin": {wrong},
+		}, http.StatusOK)
+	}
+	// 5th failure triggers global lockout, clears pending nonces, and rotates the PIN.
+	w = postOAuth(t, mux, "/oauth/authorize", url.Values{
+		"nonce": {second}, "decision": {"approve"}, "pin": {wrong},
+	}, http.StatusFound)
+	if !strings.Contains(w.Header().Get("Location"), "error=access_denied") {
+		t.Fatalf("expected access_denied on 5th global failure, got %s", w.Header().Get("Location"))
+	}
+
+	// Pre-minted nonces were cleared and further GET /oauth/authorize requests return 429.
+	postOAuth(t, mux, "/oauth/authorize", url.Values{
+		"nonce": {first}, "decision": {"approve"}, "pin": {wrong},
+	}, http.StatusBadRequest)
+	serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, authorize, nil), http.StatusTooManyRequests)
+
+	// Confirm the rotated random 6-digit PIN is well-formed.
+	newPIN, _ := s.PairingSecret()
+	if len(normalizePIN(newPIN, false)) != 6 {
+		t.Fatalf("expected 6-digit rotated PIN, got %q", newPIN)
+	}
+}
+
+func TestCIMDIPAndRedirectValidation(t *testing.T) {
+	blockedIPs := []string{
+		"127.0.0.1",
+		"::1",
+		"10.0.0.1",
+		"172.16.0.5",
+		"192.168.1.10",
+		"169.254.169.254",
+		"100.64.0.1", // Tailscale CGNAT
+		"64:ff9b::127.0.0.1", // NAT64
+		"0.0.0.0",
+		"fe80::1",
+		"fc00::1",
+	}
+	for _, raw := range blockedIPs {
+		if isPublicGlobalIP(net.ParseIP(raw)) {
+			t.Errorf("expected %s to be blocked as non-public", raw)
+		}
+	}
+	if !isPublicGlobalIP(net.ParseIP("8.8.8.8")) {
+		t.Error("expected 8.8.8.8 to be allowed as public IP")
+	}
+
+	for _, bad := range []string{
+		"http://evil.example/cb",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"https://client.example/cb#frag",
+	} {
+		if isValidRedirectURI(bad) {
+			t.Errorf("expected redirect URI %q to be rejected", bad)
+		}
+	}
+	for _, good := range []string{
+		"https://oauth-redirect.googleusercontent.com/r/abc",
+		"http://127.0.0.1:8080/cb",
+		"http://localhost/cb",
+	} {
+		if !isValidRedirectURI(good) {
+			t.Errorf("expected redirect URI %q to be allowed", good)
+		}
+	}
+}
+
+func TestBaseURLIgnoresForwardedHeadersWhenPublicURLUnset(t *testing.T) {
+	store, _ := NewStore("")
+	s, err := NewServer(Options{
+		Config: config.DefaultConfig().Auth, PolicyProfile: config.ProfileFull,
+		Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/.well-known/oauth-authorization-server", nil)
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	if got := s.BaseURL(req); got != "http://127.0.0.1:8765" {
+		t.Fatalf("BaseURL() = %q, want http://127.0.0.1:8765", got)
+	}
+}
+
+func TestStoreCapsDynamicClients(t *testing.T) {
+	store, _ := NewStore("")
+	for i := 0; i < maxDynamicClients+10; i++ {
+		err := store.PutClient(&Client{
+			ClientID:  fmt.Sprintf("gpc_%03d", i),
+			Source:    "dcr",
+			CreatedAt: time.Now().UTC().Add(time.Duration(i) * time.Second),
+		})
+		if err != nil {
+			t.Fatalf("PutClient %d: %v", i, err)
+		}
+	}
+	if got := len(store.ListClients()); got != maxDynamicClients {
+		t.Fatalf("stored %d dynamic clients, want cap %d", got, maxDynamicClients)
 	}
 }

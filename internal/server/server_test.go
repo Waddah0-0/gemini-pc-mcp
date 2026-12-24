@@ -718,3 +718,97 @@ func TestShellSessionEarlyReturn(t *testing.T) {
 		t.Fatalf("expected buffered poll-ready output, got %s", string(pollRaw))
 	}
 }
+
+func TestLocalAdminCSRFAndOAuthHostValidation(t *testing.T) {
+	cfg := config.DefaultConfig()
+	cfg.Policy.AuditLogPath = ""
+	pol, err := policy.New(cfg.Policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	mcpSrv := NewMCPServer(tools.Dependencies{
+		Policy:    pol,
+		Platform:  platform.New(),
+		Transport: "http",
+	})
+	store, _ := auth.NewStore("")
+	authSrv, err := auth.NewServer(auth.Options{
+		Config:        cfg.Auth,
+		PolicyProfile: cfg.Policy.Profile,
+		Store:         store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHTTPHandler(mcpSrv, authSrv, pol)
+
+	// 1. /ui must include anti-clickjacking headers and allow top-level external link navigation.
+	uiReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/ui", nil)
+	uiReq.RemoteAddr = "127.0.0.1:54321"
+	uiReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	uiReq.Header.Set("Sec-Fetch-Mode", "navigate")
+	uiReq.Header.Set("Sec-Fetch-Dest", "document")
+	uiW := httptest.NewRecorder()
+	h.ServeHTTP(uiW, uiReq)
+	if uiW.Code != http.StatusOK {
+		t.Fatalf("GET /ui top-level cross-site nav = %d, want 200", uiW.Code)
+	}
+	if uiW.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing X-Frame-Options: DENY, got %q", uiW.Header().Get("X-Frame-Options"))
+	}
+	if !strings.Contains(uiW.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Fatalf("missing frame-ancestors 'none' CSP, got %q", uiW.Header().Get("Content-Security-Policy"))
+	}
+
+	// Cross-site /api/status must still be blocked.
+	apiCrossReq := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/api/status", nil)
+	apiCrossReq.RemoteAddr = "127.0.0.1:54321"
+	apiCrossReq.Header.Set("Sec-Fetch-Site", "cross-site")
+	apiCrossW := httptest.NewRecorder()
+	h.ServeHTTP(apiCrossW, apiCrossReq)
+	if apiCrossW.Code != http.StatusForbidden {
+		t.Fatalf("cross-site GET /api/status = %d, want 403", apiCrossW.Code)
+	}
+
+	// 2. /api/pause must reject missing X-Requested-With and cross-origin requests.
+	csrfReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/pause", strings.NewReader(`{"paused":true}`))
+	csrfReq.RemoteAddr = "127.0.0.1:54321"
+	csrfW := httptest.NewRecorder()
+	h.ServeHTTP(csrfW, csrfReq)
+	if csrfW.Code != http.StatusForbidden {
+		t.Fatalf("POST /api/pause without header = %d, want 403", csrfW.Code)
+	}
+
+	crossOriginReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/pause", strings.NewReader(`{"paused":true}`))
+	crossOriginReq.RemoteAddr = "127.0.0.1:54321"
+	crossOriginReq.Header.Set("Origin", "https://evil.example")
+	crossOriginReq.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	crossW := httptest.NewRecorder()
+	h.ServeHTTP(crossW, crossOriginReq)
+	if crossW.Code != http.StatusForbidden {
+		t.Fatalf("cross-origin POST /api/pause = %d, want 403", crossW.Code)
+	}
+
+	// 3. Same-origin POST /api/pause with X-Requested-With succeeds.
+	okReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/pause", strings.NewReader(`{"paused":true}`))
+	okReq.RemoteAddr = "127.0.0.1:54321"
+	okReq.Header.Set("Origin", "http://127.0.0.1:8765")
+	okReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	okReq.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	okW := httptest.NewRecorder()
+	h.ServeHTTP(okW, okReq)
+	if okW.Code != http.StatusOK || !pol.Paused() {
+		t.Fatalf("same-origin POST /api/pause = %d (paused=%v), want 200 (paused=true)", okW.Code, pol.Paused())
+	}
+
+	// 4. OAuth discovery and endpoints reject foreign Host headers (DNS rebinding).
+	rebindReq := httptest.NewRequest(http.MethodGet, "http://evil.example/.well-known/oauth-authorization-server", nil)
+	rebindReq.Host = "evil.example"
+	rebindW := httptest.NewRecorder()
+	h.ServeHTTP(rebindW, rebindReq)
+	if rebindW.Code != http.StatusForbidden {
+		t.Fatalf("DNS-rebind /.well-known/oauth-authorization-server = %d, want 403", rebindW.Code)
+	}
+}

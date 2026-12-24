@@ -69,14 +69,18 @@ func New(cfg config.PolicyConfig) (*Engine, error) {
 		e.disabledTools[strings.ToLower(strings.TrimSpace(t))] = struct{}{}
 	}
 	for _, p := range cfg.AllowedPaths {
-		if abs, err := normalizePath(p); err == nil {
-			e.allowedPaths = append(e.allowedPaths, abs)
+		abs, err := normalizePath(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid allowed_paths entry %q: %w", p, err)
 		}
+		e.allowedPaths = append(e.allowedPaths, abs)
 	}
 	for _, p := range cfg.DeniedPaths {
-		if abs, err := normalizePath(p); err == nil {
-			e.deniedPaths = append(e.deniedPaths, abs)
+		abs, err := normalizePath(p)
+		if err != nil {
+			return nil, fmt.Errorf("invalid denied_paths entry %q: %w", p, err)
 		}
+		e.deniedPaths = append(e.deniedPaths, abs)
 	}
 
 	if cfg.Profile == config.ProfileBalanced {
@@ -213,6 +217,41 @@ func (e *Engine) CheckPath(target string, write bool) error {
 	return nil
 }
 
+// CheckPathTree validates access to target and ensures no denied_paths entry
+// (or balanced protected directory when write=true) is a descendant of target.
+// Use this for recursive/bulk operations like move and delete.
+func (e *Engine) CheckPathTree(target string, write bool) error {
+	if err := e.CheckPath(target, write); err != nil {
+		return err
+	}
+	norm, err := normalizePath(target)
+	if err != nil {
+		return fmt.Errorf("invalid path %q: %w", target, err)
+	}
+	for _, denied := range e.deniedPaths {
+		if pathHasPrefix(denied, norm) {
+			return fmt.Errorf("%w: %s contains denied path %s", ErrPathDenied, target, denied)
+		}
+	}
+	if write && e.cfg.Profile == config.ProfileBalanced {
+		switch runtime.GOOS {
+		case "windows":
+			if winDir := os.Getenv("WINDIR"); winDir != "" {
+				if normWin, err := normalizePath(winDir); err == nil && pathHasPrefix(normWin, norm) {
+					return fmt.Errorf("%w: %s contains protected path %s", ErrPathDenied, target, winDir)
+				}
+			}
+		case "linux":
+			for _, protected := range []string{"/bin", "/boot", "/dev", "/etc", "/lib", "/lib64", "/proc", "/root", "/sbin", "/sys", "/usr"} {
+				if pathHasPrefix(protected, norm) {
+					return fmt.Errorf("%w: %s contains protected path %s", ErrPathDenied, target, protected)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // CheckCommand validates a shell command against profile safety rules.
 func (e *Engine) CheckCommand(cmd string) error {
 	if e.paused.Load() {
@@ -293,6 +332,24 @@ func (e *Engine) RecentAudit(n int) []AuditEvent {
 }
 
 func normalizePath(p string) (string, error) {
+	if runtime.GOOS == "windows" {
+		trimmed := strings.TrimSpace(p)
+		slashNorm := strings.ReplaceAll(trimmed, "/", `\`)
+		if strings.HasPrefix(slashNorm, `\\.\`) {
+			return "", fmt.Errorf("Windows device path %q is not allowed", p)
+		}
+		if strings.HasPrefix(slashNorm, `\\?\`) {
+			rest := slashNorm[4:]
+			switch {
+			case len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`):
+				p = `\\` + rest[4:]
+			case len(rest) >= 3 && ((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z')) && rest[1] == ':' && rest[2] == '\\':
+				p = rest
+			default:
+				return "", fmt.Errorf("Windows namespace path %q is not allowed", p)
+			}
+		}
+	}
 	abs, err := filepath.Abs(filepath.Clean(p))
 	if err != nil {
 		return "", err
