@@ -21,34 +21,28 @@ var (
 	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procRegisterClassExW           = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW            = user32.NewProc("CreateWindowExW")
-	procDestroyWindow              = user32.NewProc("DestroyWindow")
-	procDefWindowProcW             = user32.NewProc("DefWindowProcW")
-	procShowWindow                 = user32.NewProc("ShowWindow")
-	procGetMessageW                = user32.NewProc("GetMessageW")
-	procTranslateMessage           = user32.NewProc("TranslateMessage")
-	procDispatchMessageW           = user32.NewProc("DispatchMessageW")
-	procPostMessageW               = user32.NewProc("PostMessageW")
-	procPostQuitMessage            = user32.NewProc("PostQuitMessage")
-	procGetSystemMetrics           = user32.NewProc("GetSystemMetrics")
-	procGetDC                      = user32.NewProc("GetDC")
-	procReleaseDC                  = user32.NewProc("ReleaseDC")
-	procUpdateLayeredWindow        = user32.NewProc("UpdateLayeredWindow")
-	procSetLayeredWindowAttributes = user32.NewProc("SetLayeredWindowAttributes")
-	procSetWindowDisplayAffinity   = user32.NewProc("SetWindowDisplayAffinity")
-	procSetWindowRgn               = user32.NewProc("SetWindowRgn")
-	procInvalidateRect             = user32.NewProc("InvalidateRect")
-	procBeginPaint                 = user32.NewProc("BeginPaint")
-	procEndPaint                   = user32.NewProc("EndPaint")
-	procFillRect                   = user32.NewProc("FillRect")
-	procDrawTextW                  = user32.NewProc("DrawTextW")
-	procSetTimer                   = user32.NewProc("SetTimer")
-	procKillTimer                  = user32.NewProc("KillTimer")
-	procSetWindowPos               = user32.NewProc("SetWindowPos")
-	procSetWindowsHookExW          = user32.NewProc("SetWindowsHookExW")
-	procUnhookWindowsHookEx        = user32.NewProc("UnhookWindowsHookEx")
-	procCallNextHookEx             = user32.NewProc("CallNextHookEx")
+	procRegisterClassExW         = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW          = user32.NewProc("CreateWindowExW")
+	procDestroyWindow            = user32.NewProc("DestroyWindow")
+	procDefWindowProcW           = user32.NewProc("DefWindowProcW")
+	procShowWindow               = user32.NewProc("ShowWindow")
+	procGetMessageW              = user32.NewProc("GetMessageW")
+	procTranslateMessage         = user32.NewProc("TranslateMessage")
+	procDispatchMessageW         = user32.NewProc("DispatchMessageW")
+	procPostMessageW             = user32.NewProc("PostMessageW")
+	procPostQuitMessage          = user32.NewProc("PostQuitMessage")
+	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
+	procGetDC                    = user32.NewProc("GetDC")
+	procReleaseDC                = user32.NewProc("ReleaseDC")
+	procUpdateLayeredWindow      = user32.NewProc("UpdateLayeredWindow")
+	procSetWindowDisplayAffinity = user32.NewProc("SetWindowDisplayAffinity")
+	procDrawTextW                = user32.NewProc("DrawTextW")
+	procSetTimer                 = user32.NewProc("SetTimer")
+	procKillTimer                = user32.NewProc("KillTimer")
+	procSetWindowPos             = user32.NewProc("SetWindowPos")
+	procSetWindowsHookExW        = user32.NewProc("SetWindowsHookExW")
+	procUnhookWindowsHookEx      = user32.NewProc("UnhookWindowsHookEx")
+	procCallNextHookEx           = user32.NewProc("CallNextHookEx")
 
 	procCreateCompatibleDC    = gdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC              = gdi32.NewProc("DeleteDC")
@@ -59,6 +53,7 @@ var (
 	procSetBkMode             = gdi32.NewProc("SetBkMode")
 	procSetTextColor          = gdi32.NewProc("SetTextColor")
 	procGetTextExtentPoint32W = gdi32.NewProc("GetTextExtentPoint32W")
+	procGdiFlush              = gdi32.NewProc("GdiFlush")
 
 	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
 	procRtlMoveMemory    = kernel32.NewProc("RtlMoveMemory")
@@ -78,22 +73,21 @@ const (
 	ulwAlpha     = 0x00000002
 	acSrcOver    = 0x00
 	acSrcAlpha   = 0x01
-	lwaAlpha     = 0x00000002
 	wdaExclCap   = 0x00000011 // WDA_EXCLUDEFROMCAPTURE (Windows 10 2004+)
 	smCXScreen   = 0
 	smCYScreen   = 1
 	biRGB        = 0
 	dibRGBColors = 0
 
-	wmDestroy   = 0x0002
-	wmPaint     = 0x000F
-	wmTimer     = 0x0113
-	wmKeyDown   = 0x0100
-	wmSysKeyDown = 0x0104
-	wmAppShow   = 0x8001
-	wmAppHide   = 0x8002
-	wmAppQuit   = 0x8003
-	wmAppCancel = 0x8004
+	wmDestroy       = 0x0002
+	wmDisplayChange = 0x007E
+	wmTimer         = 0x0113
+	wmKeyDown       = 0x0100
+	wmSysKeyDown    = 0x0104
+	wmAppShow       = 0x8001
+	wmAppHide       = 0x8002
+	wmAppQuit       = 0x8003
+	wmAppCancel     = 0x8004
 
 	whKeyboardLL  = 13
 	vkEscape      = 0x1B
@@ -113,11 +107,11 @@ const (
 	fwSemiBold      = 600
 	antialiasedQual = 4 // ANTIALIASED_QUALITY (clean grayscale alpha, no ClearType color fringing)
 
-	hwndTopmost    = ^uintptr(0) // (HWND)-1
-	swpNoActivate  = 0x0010
-	swpNoMove      = 0x0002
-	swpNoSize      = 0x0001
-	swpShowWindow  = 0x0040
+	hwndTopmost   = ^uintptr(0) // (HWND)-1
+	swpNoActivate = 0x0010
+	swpNoMove     = 0x0002
+	swpNoSize     = 0x0001
+	swpShowWindow = 0x0040
 )
 
 type wndClassExW struct {
@@ -146,15 +140,6 @@ type winMsg struct {
 	LParam  uintptr
 	Time    uint32
 	Pt      winPoint
-}
-
-type paintStruct struct {
-	HDC       uintptr
-	Erase     int32
-	Paint     winRect
-	Restore   int32
-	IncUpdate int32
-	Reserved  [32]byte
 }
 
 type blendFunction struct {
@@ -194,7 +179,20 @@ type kbdllHookStruct struct {
 var (
 	activeOverlayMu sync.RWMutex
 	activeOverlay   *winOverlay
+
+	overlayCBOnce    sync.Once
+	borderWndProcCB  uintptr
+	pillWndProcCB    uintptr
+	llKeyboardProcCB uintptr
 )
+
+func initOverlayCallbacks() {
+	overlayCBOnce.Do(func() {
+		borderWndProcCB = syscall.NewCallback(borderWndProc)
+		pillWndProcCB = syscall.NewCallback(pillWndProc)
+		llKeyboardProcCB = syscall.NewCallback(llKeyboardProc)
+	})
+}
 
 type winOverlay struct {
 	opts      Options
@@ -216,6 +214,20 @@ type winOverlay struct {
 	fontStop   uintptr
 	screenW    int
 	screenH    int
+
+	// UI-thread-only cached rendering state.
+	borderRendered        bool
+	pillRendered          bool
+	lastRenderedLabel     string
+	lastRenderedCancelled bool
+
+	// UI-thread-only reusable scratch DC/DIB for anti-aliased text compositing.
+	textDC      uintptr
+	textBmp     uintptr
+	textPrevBmp uintptr
+	textBits    unsafe.Pointer
+	textW       int
+	textH       int
 
 	mu            sync.RWMutex
 	label         string
@@ -245,6 +257,9 @@ func New(opts Options) Overlay {
 	if idle <= 0 {
 		idle = 7 * time.Second
 	}
+	if idle > 24*time.Hour {
+		idle = 24 * time.Hour
+	}
 
 	r, g, b := parseHexColor(opts.BorderColorHex)
 	ov := &winOverlay{
@@ -252,7 +267,7 @@ func New(opts Options) Overlay {
 		baseR:     r,
 		baseG:     g,
 		baseB:     b,
-		accentR:   96,  // Soft sky blue (#60A5FA) for clean inset vignette gradient
+		accentR:   96, // Soft sky blue (#60A5FA) for clean inset vignette gradient
 		accentG:   165,
 		accentB:   250,
 		thickness: thickness,
@@ -269,6 +284,7 @@ func New(opts Options) Overlay {
 	go ov.runLoop()
 	<-ov.readyCh
 	if ov.borderHwnd == 0 {
+		<-ov.doneCh
 		return noopOverlay{}
 	}
 	return ov
@@ -321,10 +337,95 @@ func (o *winOverlay) Close() error {
 	return nil
 }
 
+func (o *winOverlay) releaseTextScratch() {
+	if o.textDC != 0 && o.textPrevBmp != 0 {
+		procSelectObject.Call(o.textDC, o.textPrevBmp)
+		o.textPrevBmp = 0
+	}
+	if o.textBmp != 0 {
+		procDeleteObject.Call(o.textBmp)
+		o.textBmp = 0
+	}
+	if o.textDC != 0 {
+		procDeleteDC.Call(o.textDC)
+		o.textDC = 0
+	}
+	o.textBits = nil
+	o.textW = 0
+	o.textH = 0
+}
+
+func (o *winOverlay) ensureTextScratch(screenDC uintptr, w, h int) bool {
+	if o.textDC != 0 && o.textBmp != 0 && o.textBits != nil && o.textW >= w && o.textH >= h {
+		return true
+	}
+	allocW := max(w, o.textW)
+	allocH := max(h, o.textH)
+	if allocW < 560 {
+		allocW = 560
+	}
+	if allocH < 32 {
+		allocH = 32
+	}
+	o.releaseTextScratch()
+
+	tDC, _, _ := procCreateCompatibleDC.Call(screenDC)
+	if tDC == 0 {
+		return false
+	}
+	var tbi bitmapInfo
+	tbi.Header.Size = uint32(unsafe.Sizeof(tbi.Header))
+	tbi.Header.Width = int32(allocW)
+	tbi.Header.Height = -int32(allocH)
+	tbi.Header.Planes = 1
+	tbi.Header.BitCount = 32
+	tbi.Header.Compression = biRGB
+
+	var tPtr unsafe.Pointer
+	tBmp, _, _ := procCreateDIBSection.Call(
+		tDC,
+		uintptr(unsafe.Pointer(&tbi)),
+		dibRGBColors,
+		uintptr(unsafe.Pointer(&tPtr)),
+		0, 0,
+	)
+	if tBmp == 0 || tPtr == nil {
+		if tBmp != 0 {
+			procDeleteObject.Call(tBmp)
+		}
+		procDeleteDC.Call(tDC)
+		return false
+	}
+	prev, _, _ := procSelectObject.Call(tDC, tBmp)
+	if prev == 0 || prev == ^uintptr(0) {
+		procDeleteObject.Call(tBmp)
+		procDeleteDC.Call(tDC)
+		return false
+	}
+
+	o.textDC = tDC
+	o.textBmp = tBmp
+	o.textPrevBmp = prev
+	o.textBits = tPtr
+	o.textW = allocW
+	o.textH = allocH
+	return true
+}
+
 func (o *winOverlay) runLoop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	defer close(o.doneCh)
+	defer func() {
+		o.releaseTextScratch()
+		activeOverlayMu.Lock()
+		if activeOverlay == o {
+			activeOverlay = nil
+		}
+		activeOverlayMu.Unlock()
+		close(o.doneCh)
+	}()
+
+	initOverlayCallbacks()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
@@ -338,12 +439,9 @@ func (o *winOverlay) runLoop() {
 	borderClass, _ := windows.UTF16PtrFromString("GeminiPCMCPBorderOverlay")
 	pillClass, _ := windows.UTF16PtrFromString("GeminiPCMCPStatusPill")
 
-	borderProc := syscall.NewCallback(borderWndProc)
-	pillProc := syscall.NewCallback(pillWndProc)
-
 	wcBorder := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
-		WndProc:   borderProc,
+		WndProc:   borderWndProcCB,
 		Instance:  hInst,
 		ClassName: borderClass,
 	}
@@ -351,7 +449,7 @@ func (o *winOverlay) runLoop() {
 
 	wcPill := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
-		WndProc:   pillProc,
+		WndProc:   pillWndProcCB,
 		Instance:  hInst,
 		ClassName: pillClass,
 	}
@@ -367,6 +465,10 @@ func (o *winOverlay) runLoop() {
 		0, 0, uintptr(o.screenW), uintptr(o.screenH),
 		0, 0, hInst, 0,
 	)
+	if o.borderHwnd == 0 {
+		close(o.readyCh)
+		return
+	}
 
 	const initBarW, initBarH = 300, 30
 	barX := (o.screenW - initBarW) / 2
@@ -380,11 +482,6 @@ func (o *winOverlay) runLoop() {
 		0, 0, hInst, 0,
 	)
 
-	if o.borderHwnd == 0 {
-		close(o.readyCh)
-		return
-	}
-
 	if o.opts.HideInCapture {
 		procSetWindowDisplayAffinity.Call(o.borderHwnd, wdaExclCap)
 		if o.pillHwnd != 0 {
@@ -394,8 +491,7 @@ func (o *winOverlay) runLoop() {
 
 	// Install low-level keyboard hook on this message-pump thread for physical Esc cancellation.
 	if o.opts.OnCancel != nil {
-		kbProc := syscall.NewCallback(llKeyboardProc)
-		o.kbHook, _, _ = procSetWindowsHookExW.Call(whKeyboardLL, kbProc, hInst, 0)
+		o.kbHook, _, _ = procSetWindowsHookExW.Call(whKeyboardLL, llKeyboardProcCB, hInst, 0)
 		defer func() {
 			if o.kbHook != 0 {
 				procUnhookWindowsHookEx.Call(o.kbHook)
@@ -418,7 +514,7 @@ func (o *winOverlay) runLoop() {
 		o.fontClient, o.fontAction, o.fontKey, o.fontStop = 0, 0, 0, 0
 	}()
 
-	// Pre-render the initial soft inset vignette.
+	// Pre-render the initial soft inset vignette once.
 	o.renderBorder(215)
 	close(o.readyCh)
 
@@ -439,6 +535,27 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	activeOverlayMu.RUnlock()
 
 	switch msg {
+	case wmDisplayChange:
+		if ov != nil {
+			sw, _, _ := procGetSystemMetrics.Call(smCXScreen)
+			sh, _, _ := procGetSystemMetrics.Call(smCYScreen)
+			newW, newH := int(sw), int(sh)
+			if newW > 0 && newH > 0 && (newW != ov.screenW || newH != ov.screenH) {
+				ov.screenW, ov.screenH = newW, newH
+				ov.borderRendered = false
+				ov.pillRendered = false
+				procSetWindowPos.Call(ov.borderHwnd, hwndTopmost, 0, 0, uintptr(newW), uintptr(newH), swpNoActivate)
+				ov.renderBorder(215)
+				ov.mu.RLock()
+				vis := ov.visible
+				ov.mu.RUnlock()
+				if vis && ov.pillHwnd != 0 {
+					ov.renderStatusBar()
+				}
+			}
+		}
+		return 0
+
 	case wmAppShow:
 		if ov != nil {
 			procKillTimer.Call(hwnd, timerCancelHideID)
@@ -449,7 +566,11 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			ov.mu.Unlock()
 			ov.visibleAtomic.Store(true)
 			if !wasVisible {
-				ov.renderBorder(215)
+				if !ov.borderRendered {
+					ov.renderBorder(215)
+				} else {
+					ov.updateBorderAlpha(215)
+				}
 				procShowWindow.Call(ov.borderHwnd, swShowNoAct)
 				procSetWindowPos.Call(ov.borderHwnd, hwndTopmost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate|swpShowWindow)
 				procSetTimer.Call(hwnd, timerPulseID, 55, 0)
@@ -528,10 +649,10 @@ func borderWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 			}
 			if ov.pillHwnd != 0 {
 				procDestroyWindow.Call(ov.pillHwnd)
+				ov.pillHwnd = 0
 			}
 			procDestroyWindow.Call(hwnd)
 		}
-		procPostQuitMessage.Call(0)
 		return 0
 
 	case wmDestroy:
@@ -556,7 +677,8 @@ func llKeyboardProc(nCode int32, wParam, lParam uintptr) uintptr {
 		var kb kbdllHookStruct
 		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&kb)), lParam, unsafe.Sizeof(kb))
 		// Only trigger on a real physical Esc press (ignore SendInput-injected Esc keys).
-		if kb.VKCode == vkEscape && (kb.Flags&llkhfInjected) == 0 && ov.visibleAtomic.Load() {
+		// CompareAndSwap deduplicates key auto-repeat presses before wmAppCancel runs.
+		if kb.VKCode == vkEscape && (kb.Flags&llkhfInjected) == 0 && ov.visibleAtomic.CompareAndSwap(true, false) {
 			procPostMessageW.Call(ov.borderHwnd, wmAppCancel, 0, 0)
 			// Consume this Esc keystroke so stopping the AI does not also close a dialog in the focused app.
 			return 1
@@ -621,7 +743,7 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 	bi.Header.BitCount = 32
 	bi.Header.Compression = biRGB
 
-	var bitsPtr uintptr
+	var bitsPtr unsafe.Pointer
 	hBmp, _, _ := procCreateDIBSection.Call(
 		memDC,
 		uintptr(unsafe.Pointer(&bi)),
@@ -629,7 +751,10 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 		uintptr(unsafe.Pointer(&bitsPtr)),
 		0, 0,
 	)
-	if hBmp == 0 || bitsPtr == 0 {
+	if hBmp == 0 || bitsPtr == nil {
+		if hBmp != 0 {
+			procDeleteObject.Call(hBmp)
+		}
 		return
 	}
 	defer procDeleteObject.Call(hBmp)
@@ -637,8 +762,23 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 	oldObj, _, _ := procSelectObject.Call(memDC, hBmp)
 	defer procSelectObject.Call(memDC, oldObj)
 
-	pix := make([]byte, w*h*4)
+	// Write directly into the zero-initialized DIB buffer (avoids 8-33 MB Go slice + copy).
+	pix := unsafe.Slice((*byte)(bitsPtr), w*h*4)
+
+	// Precompute 1D falloff LUT so border rendering does <= 56 math.Pow calls instead of ~400k.
+	var falloffLUT [64]float64
 	gf := float64(glow)
+	for d := 0; d < glow; d++ {
+		t := 1.0 - float64(d)/gf
+		falloffLUT[d] = math.Pow(t, 2.35)
+	}
+
+	invW := 0.5 / float64(w)
+	invH := 0.5 / float64(h)
+	baseR, baseG, baseB := float64(o.baseR), float64(o.baseG), float64(o.baseB)
+	diffR := float64(o.accentR) - baseR
+	diffG := float64(o.accentG) - baseG
+	diffB := float64(o.accentB) - baseB
 
 	paintPixel := func(x, y int) {
 		dx := min(x, w-1-x)
@@ -646,29 +786,28 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 		if dx >= glow && dy >= glow {
 			return
 		}
-		// Smooth inset vignette falloff from both axes combined cleanly at corners.
 		var fx, fy float64
 		if dx < glow {
-			t := 1.0 - float64(dx)/gf
-			fx = math.Pow(t, 2.35)
+			fx = falloffLUT[dx]
 		}
 		if dy < glow {
-			t := 1.0 - float64(dy)/gf
-			fy = math.Pow(t, 2.35)
+			fy = falloffLUT[dy]
 		}
 		// Screen-blend the horizontal and vertical vignette falloffs so corners stay silky without creases.
 		falloff := 1.0 - (1.0-fx)*(1.0-fy)
 		// Cap max inset alpha (~0.62) with a crisp 2px inner hairline rim so it looks refined, not heavy.
 		alpha := falloff * 0.62
 		if dx <= 1 || dy <= 1 {
-			alpha = math.Max(alpha, 0.85)
+			if alpha < 0.85 {
+				alpha = 0.85
+			}
 		}
 
 		// Clean cobalt-to-sky perimeter gradient.
-		mix := (float64(x)/float64(w) + float64(y)/float64(h)) * 0.5
-		r := float64(o.baseR)*(1-mix) + float64(o.accentR)*mix
-		g := float64(o.baseG)*(1-mix) + float64(o.accentG)*mix
-		b := float64(o.baseB)*(1-mix) + float64(o.accentB)*mix
+		mix := float64(x)*invW + float64(y)*invH
+		r := baseR + diffR*mix
+		g := baseG + diffG*mix
+		b := baseB + diffB*mix
 
 		aByte := uint8(math.Min(255, alpha*255))
 		idx := (y*w + x) * 4
@@ -678,7 +817,7 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 		pix[idx+3] = aByte
 	}
 
-	// Only iterate over the 4 inset edge bands (fast: < 2ms, skips transparent interior).
+	// Only iterate over the 4 inset edge bands (skips transparent interior).
 	for y := 0; y < glow && y < h; y++ {
 		for x := 0; x < w; x++ {
 			paintPixel(x, y)
@@ -697,8 +836,6 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 			paintPixel(x, y)
 		}
 	}
-
-	procRtlMoveMemory.Call(bitsPtr, uintptr(unsafe.Pointer(&pix[0])), uintptr(len(pix)))
 
 	ptDst := winPoint{X: 0, Y: 0}
 	sz := winSize{CX: int32(w), CY: int32(h)}
@@ -719,6 +856,7 @@ func (o *winOverlay) renderBorder(constAlpha byte) {
 		uintptr(unsafe.Pointer(&blend)),
 		ulwAlpha,
 	)
+	o.borderRendered = true
 }
 
 func (o *winOverlay) updateBorderAlpha(alpha byte) {
@@ -751,8 +889,10 @@ func measureTextWidth(hdc uintptr, hFont uintptr, text string) int {
 	if text == "" {
 		return 0
 	}
-	oldFont, _, _ := procSelectObject.Call(hdc, hFont)
-	defer procSelectObject.Call(hdc, oldFont)
+	if hFont != 0 {
+		oldFont, _, _ := procSelectObject.Call(hdc, hFont)
+		defer procSelectObject.Call(hdc, oldFont)
+	}
 	u16, err := windows.UTF16FromString(text)
 	if err != nil || len(u16) <= 1 {
 		return 0
@@ -784,6 +924,10 @@ func (o *winOverlay) renderStatusBar() {
 	rawLabel := o.label
 	isCancelled := o.cancelled
 	o.mu.RUnlock()
+
+	if o.pillRendered && rawLabel == o.lastRenderedLabel && isCancelled == o.lastRenderedCancelled {
+		return
+	}
 
 	var client, action string
 	var dotR, dotG, dotB uint8
@@ -826,9 +970,13 @@ func (o *winOverlay) renderStatusBar() {
 		escKeyH    = 17
 		escStopGap = 6
 		maxBarW    = 560
+		maxClientW = 140
 	)
 
 	clientW := measureTextWidth(memDC, fontClient, client)
+	if clientW > maxClientW {
+		clientW = maxClientW
+	}
 	actionW := measureTextWidth(memDC, fontAction, action)
 	stopW := 0
 	escSectionW := 0
@@ -860,7 +1008,7 @@ func (o *winOverlay) renderStatusBar() {
 	bi.Header.BitCount = 32
 	bi.Header.Compression = biRGB
 
-	var bitsPtr uintptr
+	var bitsPtr unsafe.Pointer
 	hBmp, _, _ := procCreateDIBSection.Call(
 		memDC,
 		uintptr(unsafe.Pointer(&bi)),
@@ -868,7 +1016,10 @@ func (o *winOverlay) renderStatusBar() {
 		uintptr(unsafe.Pointer(&bitsPtr)),
 		0, 0,
 	)
-	if hBmp == 0 || bitsPtr == 0 {
+	if hBmp == 0 || bitsPtr == nil {
+		if hBmp != 0 {
+			procDeleteObject.Call(hBmp)
+		}
 		return
 	}
 	defer procDeleteObject.Call(hBmp)
@@ -876,17 +1027,17 @@ func (o *winOverlay) renderStatusBar() {
 	oldObj, _, _ := procSelectObject.Call(memDC, hBmp)
 	defer procSelectObject.Call(memDC, oldObj)
 
-	pix := make([]byte, barW*barH*4)
+	// Write directly into the DIB pixel buffer.
+	pix := unsafe.Slice((*byte)(bitsPtr), barW*barH*4)
 
 	// 1. Docked-top tab: flat top edge (y=0), 6px anti-aliased bottom corners only.
-	// Fast path fills interior and straight 1px edges directly; 4x4 supersampling runs only on the two corner squares.
 	const (
-		cornerR          = 6.0
-		cornerInt        = 7
-		bgR, bgG, bgB    = 17.0, 18.0, 22.0 // matte charcoal (#111216)
-		bgAlpha          = 0.93
-		bdR, bdG, bdB    = 45.0, 49.0, 58.0 // crisp 1px hairline (#2D313A)
-		bdAlpha          = 0.98
+		cornerR       = 6.0
+		cornerInt     = 7
+		bgR, bgG, bgB = 17.0, 18.0, 22.0 // matte charcoal (#111216)
+		bgAlpha       = 0.93
+		bdR, bdG, bdB = 45.0, 49.0, 58.0 // crisp 1px hairline (#2D313A)
+		bdAlpha       = 0.98
 	)
 	bgPB := uint8(math.Floor(bgB * bgAlpha))
 	bgPG := uint8(math.Floor(bgG * bgAlpha))
@@ -1042,53 +1193,44 @@ func (o *winOverlay) renderStatusBar() {
 		}
 	}
 
-	// 4. Composite crisp grayscale-antialiased text onto the premultiplied BGRA buffer.
+	// 4. Composite crisp grayscale-antialiased text using a single reusable scratch DC/DIB.
 	drawText := func(hFont uintptr, text string, x, y, w, h int, flags uint32, tr, tg, tb uint8) {
 		if text == "" || w <= 0 || h <= 0 {
 			return
 		}
-		tDC, _, _ := procCreateCompatibleDC.Call(screenDC)
-		if tDC == 0 {
+		if !o.ensureTextScratch(screenDC, w, h) {
 			return
 		}
-		defer procDeleteDC.Call(tDC)
 
-		var tbi bitmapInfo
-		tbi.Header.Size = uint32(unsafe.Sizeof(tbi.Header))
-		tbi.Header.Width = int32(w)
-		tbi.Header.Height = -int32(h)
-		tbi.Header.Planes = 1
-		tbi.Header.BitCount = 32
-		tbi.Header.Compression = biRGB
-
-		var tPtr uintptr
-		tBmp, _, _ := procCreateDIBSection.Call(tDC, uintptr(unsafe.Pointer(&tbi)), dibRGBColors, uintptr(unsafe.Pointer(&tPtr)), 0, 0)
-		if tBmp == 0 || tPtr == 0 {
-			return
+		// Clear only the w x h sub-region of the scratch DIB.
+		scratch := unsafe.Slice((*byte)(o.textBits), o.textW*o.textH*4)
+		stride := o.textW * 4
+		rowBytes := w * 4
+		for ty := 0; ty < h; ty++ {
+			clear(scratch[ty*stride : ty*stride+rowBytes])
 		}
-		defer procDeleteObject.Call(tBmp)
 
-		oldT, _, _ := procSelectObject.Call(tDC, tBmp)
-		defer procSelectObject.Call(tDC, oldT)
+		var oldF uintptr
 		if hFont != 0 {
-			oldF, _, _ := procSelectObject.Call(tDC, hFont)
-			defer procSelectObject.Call(tDC, oldF)
+			oldF, _, _ = procSelectObject.Call(o.textDC, hFont)
+			defer procSelectObject.Call(o.textDC, oldF)
 		}
 
-		procSetBkMode.Call(tDC, transparentMode)
-		procSetTextColor.Call(tDC, rgb(255, 255, 255))
+		procSetBkMode.Call(o.textDC, transparentMode)
+		procSetTextColor.Call(o.textDC, rgb(255, 255, 255))
 		txtPtr, err := windows.UTF16PtrFromString(text)
 		if err != nil {
 			return
 		}
 		rc := winRect{Left: 0, Top: 0, Right: int32(w), Bottom: int32(h)}
-		procDrawTextW.Call(tDC, uintptr(unsafe.Pointer(txtPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&rc)), uintptr(flags))
+		procDrawTextW.Call(o.textDC, uintptr(unsafe.Pointer(txtPtr)), ^uintptr(0), uintptr(unsafe.Pointer(&rc)), uintptr(flags))
+		// Flush batched GDI commands before reading directly from the DIB pixel buffer.
+		procGdiFlush.Call()
 
-		src := make([]byte, w*h*4)
-		procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&src[0])), tPtr, uintptr(len(src)))
 		for ty := 0; ty < h; ty++ {
+			rowOff := ty * stride
 			for tx := 0; tx < w; tx++ {
-				cov := src[(ty*w+tx)*4+1] // green channel luminance (R=G=B for grayscale AA)
+				cov := scratch[rowOff+tx*4+1] // green channel luminance (R=G=B for grayscale AA)
 				if cov > 0 {
 					blendPixel(x+tx, y+ty, tr, tg, tb, float64(cov)/255.0)
 				}
@@ -1096,14 +1238,12 @@ func (o *winOverlay) renderStatusBar() {
 		}
 	}
 
-	drawText(fontClient, client, clientX, 0, clientW+2, barH, dtVCenter|dtSingleLine, 244, 244, 246)
+	drawText(fontClient, client, clientX, 0, clientW+2, barH, dtVCenter|dtSingleLine|dtEndEllipsis, 244, 244, 246)
 	drawText(fontAction, action, actionX, 0, actionW+2, barH, dtVCenter|dtSingleLine|dtEndEllipsis, 163, 168, 180)
 	if showEsc {
 		drawText(fontKey, "Esc", escBoxX, escBoxY, escKeyW, escKeyH, dtCenter|dtVCenter|dtSingleLine, 212, 216, 224)
 		drawText(fontStop, "Stop", stopX, 0, stopW+2, barH, dtVCenter|dtSingleLine, 126, 132, 146)
 	}
-
-	procRtlMoveMemory.Call(bitsPtr, uintptr(unsafe.Pointer(&pix[0])), uintptr(len(pix)))
 
 	barX := (o.screenW - barW) / 2
 	ptDst := winPoint{X: int32(barX), Y: 0}
@@ -1125,8 +1265,11 @@ func (o *winOverlay) renderStatusBar() {
 		uintptr(unsafe.Pointer(&blend)),
 		ulwAlpha,
 	)
-}
 
+	o.pillRendered = true
+	o.lastRenderedLabel = rawLabel
+	o.lastRenderedCancelled = isCancelled
+}
 
 func rgb(r, g, b uint8) uintptr {
 	return uintptr(uint32(r) | uint32(g)<<8 | uint32(b)<<16)

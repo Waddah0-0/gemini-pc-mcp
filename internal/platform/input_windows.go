@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -47,13 +48,13 @@ const (
 
 // Exact 64-bit Win32 INPUT struct layouts (40 bytes each on amd64/arm64).
 type mouseInput struct {
-	DX          int32
-	DY          int32
-	MouseData   uint32
-	Flags       uint32
-	Time        uint32
-	_           uint32
-	ExtraInfo   uintptr
+	DX        int32
+	DY        int32
+	MouseData uint32
+	Flags     uint32
+	Time      uint32
+	_         uint32
+	ExtraInfo uintptr
 }
 
 type winMouseInput struct {
@@ -80,8 +81,9 @@ type winKeybdInput struct {
 
 // MouseAction executes mouse movement, clicks, drags, or wheel scrolling in physical desktop coordinates.
 func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest) error {
+	smooth := b.smoothMouse.Load()
 	moveTo := func(x, y int) error {
-		if b.smoothMouse {
+		if smooth {
 			return smoothMouseMove(ctx, x, y)
 		}
 		return sendMouseMove(x, y)
@@ -95,7 +97,7 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		if err := moveTo(req.X, req.Y); err != nil {
 			return err
 		}
-		if b.smoothMouse {
+		if smooth {
 			if err := sleepCtx(ctx, 8*time.Millisecond); err != nil {
 				return err
 			}
@@ -108,7 +110,7 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		if err := moveTo(req.X, req.Y); err != nil {
 			return err
 		}
-		if b.smoothMouse {
+		if smooth {
 			if err := sleepCtx(ctx, 8*time.Millisecond); err != nil {
 				return err
 			}
@@ -127,7 +129,7 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		if err := moveTo(req.X, req.Y); err != nil {
 			return err
 		}
-		if b.smoothMouse {
+		if smooth {
 			if err := sleepCtx(ctx, 8*time.Millisecond); err != nil {
 				return err
 			}
@@ -140,7 +142,7 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		if err := moveTo(req.X, req.Y); err != nil {
 			return err
 		}
-		if b.smoothMouse {
+		if smooth {
 			if err := sleepCtx(ctx, 8*time.Millisecond); err != nil {
 				return err
 			}
@@ -178,6 +180,7 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 		if err := sendMouseFlags(downFlag, 0); err != nil {
 			return err
 		}
+		vx, vy, vw, vh := getVirtualScreenBounds()
 		// Smoothly interpolate drag over 12 eased steps so apps recognize drag gestures reliably.
 		const steps = 12
 		for i := 1; i <= steps; i++ {
@@ -188,11 +191,14 @@ func (b *windowsBackend) MouseAction(ctx context.Context, req MouseActionRequest
 			t := easeInOutCubic(float64(i) / float64(steps))
 			ix := int(math.Round(float64(req.X) + float64(req.EndX-req.X)*t))
 			iy := int(math.Round(float64(req.Y) + float64(req.EndY-req.Y)*t))
-			if err := sendMouseMove(ix, iy); err != nil {
+			if err := sendMouseMoveInBounds(ix, iy, vx, vy, vw, vh); err != nil {
 				_ = sendMouseFlags(upFlag, 0)
 				return err
 			}
-			time.Sleep(7 * time.Millisecond)
+			if err := sleepCtx(ctx, 7*time.Millisecond); err != nil {
+				_ = sendMouseFlags(upFlag, 0)
+				return err
+			}
 		}
 		return sendMouseFlags(upFlag, 0)
 	case "scroll":
@@ -242,6 +248,7 @@ func smoothMouseMove(ctx context.Context, targetX, targetY int) error {
 	if steps > 12 {
 		steps = 12
 	}
+	vx, vy, vw, vh := getVirtualScreenBounds()
 	for i := 1; i <= steps; i++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -249,10 +256,12 @@ func smoothMouseMove(ctx context.Context, targetX, targetY int) error {
 		t := easeInOutCubic(float64(i) / float64(steps))
 		ix := int(math.Round(float64(startX) + float64(targetX-startX)*t))
 		iy := int(math.Round(float64(startY) + float64(targetY-startY)*t))
-		if err := sendMouseMove(ix, iy); err != nil {
+		if err := sendMouseMoveInBounds(ix, iy, vx, vy, vw, vh); err != nil {
 			return err
 		}
-		time.Sleep(5 * time.Millisecond)
+		if err := sleepCtx(ctx, 5*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -275,43 +284,66 @@ func mouseButtonFlags(button string) (down, up uint32) {
 	}
 }
 
-func sendMouseMove(x, y int) error {
-	vx := getSystemMetric(smXVirtualScreen)
-	vy := getSystemMetric(smYVirtualScreen)
-	vw := getSystemMetric(smCXVirtualScreen)
-	vh := getSystemMetric(smCYVirtualScreen)
+func getVirtualScreenBounds() (vx, vy, vw, vh int) {
+	vx = getSystemMetric(smXVirtualScreen)
+	vy = getSystemMetric(smYVirtualScreen)
+	vw = getSystemMetric(smCXVirtualScreen)
+	vh = getSystemMetric(smCYVirtualScreen)
 	if vw <= 1 {
 		vw = 1920
 	}
 	if vh <= 1 {
 		vh = 1080
 	}
+	return vx, vy, vw, vh
+}
 
-	nx := int32(math.Round(float64(x-vx) * 65535.0 / float64(vw-1)))
-	ny := int32(math.Round(float64(y-vy) * 65535.0 / float64(vh-1)))
+// normalizeMouseCoord maps a physical desktop pixel coordinate to Win32's [0, 65535]
+// MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_VIRTUALDESK space using pixel-center rounding so
+// Windows' floor(dx * span / 65536) lands on the exact target pixel with zero off-by-one.
+func normalizeMouseCoord(pos, origin, span int) int32 {
+	if span <= 1 {
+		return 0
+	}
+	n := int64(math.Floor((float64(pos-origin) + 0.5) * 65536.0 / float64(span)))
+	if n < 0 {
+		return 0
+	}
+	if n > 65535 {
+		return 65535
+	}
+	return int32(n)
+}
 
-	in := winMouseInput{
+func sendMouseMove(x, y int) error {
+	vx, vy, vw, vh := getVirtualScreenBounds()
+	return sendMouseMoveInBounds(x, y, vx, vy, vw, vh)
+}
+
+func sendMouseMoveInBounds(x, y, vx, vy, vw, vh int) error {
+	var in [1]winMouseInput
+	in[0] = winMouseInput{
 		Type: inputMouse,
 		MI: mouseInput{
-			DX:    nx,
-			DY:    ny,
+			DX:    normalizeMouseCoord(x, vx, vw),
+			DY:    normalizeMouseCoord(y, vy, vh),
 			Flags: mouseEventFMove | mouseEventFAbsolute | mouseEventFVirtualDesk,
 		},
 	}
-	return sendMouseInputs([]winMouseInput{in})
+	return sendMouseInputs(in[:])
 }
 
 func sendMouseClick(downFlag, upFlag uint32) error {
-	return sendMouseInputs([]winMouseInput{
-		{Type: inputMouse, MI: mouseInput{Flags: downFlag}},
-		{Type: inputMouse, MI: mouseInput{Flags: upFlag}},
-	})
+	var in [2]winMouseInput
+	in[0] = winMouseInput{Type: inputMouse, MI: mouseInput{Flags: downFlag}}
+	in[1] = winMouseInput{Type: inputMouse, MI: mouseInput{Flags: upFlag}}
+	return sendMouseInputs(in[:])
 }
 
 func sendMouseFlags(flags, data uint32) error {
-	return sendMouseInputs([]winMouseInput{
-		{Type: inputMouse, MI: mouseInput{Flags: flags, MouseData: data}},
-	})
+	var in [1]winMouseInput
+	in[0] = winMouseInput{Type: inputMouse, MI: mouseInput{Flags: flags, MouseData: data}}
+	return sendMouseInputs(in[:])
 }
 
 func sendMouseInputs(inputs []winMouseInput) error {
@@ -324,9 +356,16 @@ func sendMouseInputs(inputs []winMouseInput) error {
 		unsafe.Sizeof(inputs[0]),
 	)
 	if int(n) != len(inputs) {
-		return fmt.Errorf("SendInput(mouse) sent %d/%d: %w", n, len(inputs), err)
+		return formatSendInputError("mouse", int(n), len(inputs), err)
 	}
 	return nil
+}
+
+func formatSendInputError(kind string, sent, want int, err error) error {
+	if err == nil || err == syscall.Errno(0) {
+		return fmt.Errorf("SendInput(%s) sent %d/%d (blocked by UIPI/elevated target window or secure desktop)", kind, sent, want)
+	}
+	return fmt.Errorf("SendInput(%s) sent %d/%d: %w", kind, sent, want, err)
 }
 
 // KeyboardAction sends Unicode text, single key presses, or multi-key combos via Win32 SendInput.
@@ -346,13 +385,17 @@ func (b *windowsBackend) KeyboardAction(ctx context.Context, req KeyboardActionR
 		if err != nil {
 			return err
 		}
-		return sendKeybdInputs([]winKeybdInput{makeKeyInput(vk, ext, false)})
+		var in [1]winKeybdInput
+		in[0] = makeKeyInput(vk, ext, false)
+		return sendKeybdInputs(in[:])
 	case "key_up":
 		vk, ext, err := parseVirtualKey(req.Key)
 		if err != nil {
 			return err
 		}
-		return sendKeybdInputs([]winKeybdInput{makeKeyInput(vk, ext, true)})
+		var in [1]winKeybdInput
+		in[0] = makeKeyInput(vk, ext, true)
+		return sendKeybdInputs(in[:])
 	case "key_combo":
 		if len(req.Keys) == 0 {
 			return errors.New("keys list is required for key_combo")
@@ -391,6 +434,7 @@ func sendUnicodeText(ctx context.Context, text string) error {
 	// Batching many KEYEVENTF_UNICODE events into a single SendInput call overflows
 	// Windows 11 WinUI 3 / TSF input queues (e.g., Notepad) and causes dropped or
 	// repeated characters.
+	var buf [4]winKeybdInput
 	for _, r := range text {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -400,35 +444,52 @@ func sendUnicodeText(ctx context.Context, text string) error {
 			if err := sendKeyTap(0x0D, false); err != nil {
 				return err
 			}
-			time.Sleep(10 * time.Millisecond)
+			if err := sleepCtx(ctx, 10*time.Millisecond); err != nil {
+				return err
+			}
 		case '\r':
 			continue
 		case '\t':
 			if err := sendKeyTap(0x09, false); err != nil {
 				return err
 			}
-			time.Sleep(6 * time.Millisecond)
+			if err := sleepCtx(ctx, 6*time.Millisecond); err != nil {
+				return err
+			}
 		default:
-			for _, u16 := range utf16.Encode([]rune{r}) {
-				pair := []winKeybdInput{
-					{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode}},
-					{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode | keyEventFKeyUp}},
+			if r <= 0xFFFF {
+				u16 := uint16(r)
+				buf[0] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode}}
+				buf[1] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u16, Flags: keyEventFUnicode | keyEventFKeyUp}}
+				if err := sendKeybdInputs(buf[:2]); err != nil {
+					return err
 				}
-				if err := sendKeybdInputs(pair); err != nil {
+			} else {
+				// Non-BMP character (e.g., emoji): send both UTF-16 surrogate code units
+				// in a single 4-event SendInput so Win32/TSF reconstructs the surrogate pair.
+				r1, r2 := utf16.EncodeRune(r)
+				u1, u2 := uint16(r1), uint16(r2)
+				buf[0] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u1, Flags: keyEventFUnicode}}
+				buf[1] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u1, Flags: keyEventFUnicode | keyEventFKeyUp}}
+				buf[2] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u2, Flags: keyEventFUnicode}}
+				buf[3] = winKeybdInput{Type: inputKeyboard, KI: keybdInput{Scan: u2, Flags: keyEventFUnicode | keyEventFKeyUp}}
+				if err := sendKeybdInputs(buf[:4]); err != nil {
 					return err
 				}
 			}
-			time.Sleep(3 * time.Millisecond)
+			if err := sleepCtx(ctx, 3*time.Millisecond); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
 }
 
 func sendKeyTap(vk uint16, ext bool) error {
-	return sendKeybdInputs([]winKeybdInput{
-		makeKeyInput(vk, ext, false),
-		makeKeyInput(vk, ext, true),
-	})
+	var in [2]winKeybdInput
+	in[0] = makeKeyInput(vk, ext, false)
+	in[1] = makeKeyInput(vk, ext, true)
+	return sendKeybdInputs(in[:])
 }
 
 func makeKeyInput(vk uint16, ext, up bool) winKeybdInput {
@@ -455,7 +516,7 @@ func sendKeybdInputs(inputs []winKeybdInput) error {
 		unsafe.Sizeof(inputs[0]),
 	)
 	if int(n) != len(inputs) {
-		return fmt.Errorf("SendInput(keyboard) sent %d/%d: %w", n, len(inputs), err)
+		return formatSendInputError("keyboard", int(n), len(inputs), err)
 	}
 	return nil
 }

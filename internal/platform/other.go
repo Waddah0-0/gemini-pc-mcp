@@ -4,6 +4,7 @@ package platform
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"os/user"
@@ -53,6 +54,12 @@ func (b *otherBackend) ListProcesses(_ context.Context, _ string) ([]ProcessInfo
 	return nil, ErrUnsupported
 }
 func (b *otherBackend) KillProcess(_ context.Context, pid uint32, _ bool) error {
+	if pid == 0 {
+		return errors.New("refusing to kill PID 0")
+	}
+	if pid == uint32(os.Getpid()) {
+		return errors.New("refusing to kill current process")
+	}
 	p, err := os.FindProcess(int(pid))
 	if err != nil {
 		return err

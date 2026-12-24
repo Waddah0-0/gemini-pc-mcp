@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unsafe"
@@ -24,8 +25,11 @@ var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	psapi    = windows.NewLazySystemDLL("psapi.dll")
+	ole32    = windows.NewLazySystemDLL("ole32.dll")
+	oleaut32 = windows.NewLazySystemDLL("oleaut32.dll")
 
 	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
 	procOpenClipboard                 = user32.NewProc("OpenClipboard")
 	procCloseClipboard                = user32.NewProc("CloseClipboard")
 	procEmptyClipboard                = user32.NewProc("EmptyClipboard")
@@ -45,13 +49,24 @@ var (
 	procGetDriveTypeW           = kernel32.NewProc("GetDriveTypeW")
 
 	procGetProcessMemoryInfo = psapi.NewProc("GetProcessMemoryInfo")
+
+	procCoInitializeEx   = ole32.NewProc("CoInitializeEx")
+	procCoUninitialize   = ole32.NewProc("CoUninitialize")
+	procCoCreateInstance = ole32.NewProc("CoCreateInstance")
+
+	procSysFreeString = oleaut32.NewProc("SysFreeString")
+	procSysStringLen  = oleaut32.NewProc("SysStringLen")
 )
 
 const (
-	cfUnicodeText            = 13
-	gmemMoveable             = 0x0002
-	driveFixed               = 3
-	dpiAwarenessPerMonitorV2 = ^uintptr(3) // (DPI_AWARENESS_CONTEXT)-4
+	cfUnicodeText             = 13
+	gmemMoveable              = 0x0002
+	driveFixed                = 3
+	dpiAwarenessPerMonitorV2  = ^uintptr(3) // (DPI_AWARENESS_CONTEXT)-4
+	processPerMonitorDPIAware = 2
+	coinitMultithreaded       = 0x0
+	coinitApartmentThreaded   = 0x2
+	coinitDisableOLE1DDE      = 0x4
 )
 
 type memoryStatusEx struct {
@@ -80,51 +95,61 @@ type processMemoryCounters struct {
 }
 
 type windowsBackend struct {
-	smoothMouse bool
+	smoothMouse atomic.Bool
 
 	displayMu  sync.Mutex
 	displays   []DisplayInfo
 	displaysAt time.Time
+
+	capture captureCache
+	comUIA  comUIAWorker
+	uia     uiaWorker
 }
 
 // New returns the native Windows Platform implementation (pure Go Win32 syscalls, no CGo).
 func New() Platform {
-	globalUIA.mu.Lock()
-	globalUIA.closed = false
-	globalUIA.mu.Unlock()
-	return &windowsBackend{smoothMouse: true}
+	b := &windowsBackend{}
+	b.smoothMouse.Store(true)
+	return b
 }
 
 func (b *windowsBackend) SetSmoothMouse(enabled bool) {
-	b.smoothMouse = enabled
+	b.smoothMouse.Store(enabled)
 }
 
 func (b *windowsBackend) Close() error {
-	globalUIA.mu.Lock()
-	defer globalUIA.mu.Unlock()
-	globalUIA.closed = true
-	globalUIA.resetLocked()
+	b.capture.close()
+	b.comUIA.close()
+	b.uia.close()
 	return nil
 }
 
-// Warmup pre-starts the persistent PowerShell UI Automation worker asynchronously
+// Warmup pre-starts the native COM UI Automation worker asynchronously
 // so the first ui_inspect or ui_click call avoids cold-start latency.
 func (b *windowsBackend) Warmup() {
 	go func() {
-		globalUIA.mu.Lock()
-		if !globalUIA.closed {
-			_ = globalUIA.ensureStartedLocked()
+		if err := b.comUIA.warmup(); err != nil {
+			b.uia.warmup()
 		}
-		globalUIA.mu.Unlock()
 	}()
 }
 
-// InitDPI enables Per-Monitor DPI Awareness v2 so screenshots and mouse coordinates stay 1:1.
+// InitDPI enables Per-Monitor DPI Awareness v2 (with older-Windows fallbacks)
+// so screenshots and mouse coordinates stay 1:1.
 func (b *windowsBackend) InitDPI() error {
-	if err := procSetProcessDpiAwarenessContext.Find(); err != nil {
-		return nil
+	if procSetProcessDpiAwarenessContext.Find() == nil {
+		if r, _, _ := procSetProcessDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2); r != 0 {
+			return nil
+		}
 	}
-	_, _, _ = procSetProcessDpiAwarenessContext.Call(dpiAwarenessPerMonitorV2)
+	if procSetProcessDpiAwareness.Find() == nil {
+		if hr, _, _ := procSetProcessDpiAwareness.Call(processPerMonitorDPIAware); hr == 0 {
+			return nil
+		}
+	}
+	if procSetProcessDPIAware.Find() == nil {
+		_, _, _ = procSetProcessDPIAware.Call()
+	}
 	return nil
 }
 
@@ -164,11 +189,14 @@ func (b *windowsBackend) SystemInfo(_ context.Context) (*SystemInfo, error) {
 }
 
 // ClipboardGet reads UTF-16 text from the Windows clipboard.
-func (b *windowsBackend) ClipboardGet(_ context.Context) (string, error) {
+func (b *windowsBackend) ClipboardGet(ctx context.Context) (string, error) {
 	if r, _, _ := procIsClipboardFormatAvailable.Call(cfUnicodeText); r == 0 {
 		return "", nil
 	}
-	if err := openClipboardWithRetry(); err != nil {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := openClipboardWithRetry(ctx); err != nil {
 		return "", err
 	}
 	defer procCloseClipboard.Call()
@@ -196,7 +224,7 @@ func (b *windowsBackend) ClipboardGet(_ context.Context) (string, error) {
 }
 
 // ClipboardSet writes UTF-16 text to the Windows clipboard.
-func (b *windowsBackend) ClipboardSet(_ context.Context, text string) error {
+func (b *windowsBackend) ClipboardSet(ctx context.Context, text string) error {
 	encoded := utf16.Encode([]rune(text))
 	encoded = append(encoded, 0)
 	byteLen := uintptr(len(encoded) * 2)
@@ -213,13 +241,19 @@ func (b *windowsBackend) ClipboardSet(_ context.Context, text string) error {
 	_, _, _ = procRtlMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&encoded[0])), byteLen)
 	procGlobalUnlock.Call(hMem)
 
-	if err := openClipboardWithRetry(); err != nil {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := openClipboardWithRetry(ctx); err != nil {
 		procGlobalFree.Call(hMem)
 		return err
 	}
 	defer procCloseClipboard.Call()
 
-	procEmptyClipboard.Call()
+	if r, _, err := procEmptyClipboard.Call(); r == 0 {
+		procGlobalFree.Call(hMem)
+		return fmt.Errorf("EmptyClipboard failed: %w", err)
+	}
 	r, _, err := procSetClipboardData.Call(cfUnicodeText, hMem)
 	if r == 0 {
 		procGlobalFree.Call(hMem)
@@ -228,8 +262,102 @@ func (b *windowsBackend) ClipboardSet(_ context.Context, text string) error {
 	return nil
 }
 
-// ListProcesses enumerates running processes using CreateToolhelp32Snapshot + GetProcessMemoryInfo.
+// ListProcesses enumerates running processes using NtQuerySystemInformation in a single syscall
+// (with CreateToolhelp32Snapshot fallback).
 func (b *windowsBackend) ListProcesses(_ context.Context, filter string) ([]ProcessInfo, error) {
+	filterLower := strings.ToLower(strings.TrimSpace(filter))
+	out, err := listProcessesNT(filterLower)
+	if err != nil {
+		out, err = listProcessesToolhelp(filterLower)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].MemMB != out[j].MemMB {
+			return out[i].MemMB > out[j].MemMB
+		}
+		return out[i].PID < out[j].PID
+	})
+	return out, nil
+}
+
+var ntProcBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 512*1024)
+		return &b
+	},
+}
+
+func listProcessesNT(filterLower string) ([]ProcessInfo, error) {
+	const maxBufSize = 32 * 1024 * 1024
+
+	bufPtr := ntProcBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	defer func() {
+		if cap(buf) <= 4*1024*1024 {
+			*bufPtr = buf
+			ntProcBufPool.Put(bufPtr)
+		}
+	}()
+
+	for {
+		var retLen uint32
+		err := windows.NtQuerySystemInformation(
+			windows.SystemProcessInformation,
+			unsafe.Pointer(&buf[0]),
+			uint32(len(buf)),
+			&retLen,
+		)
+		if err == nil {
+			break
+		}
+		if err != windows.STATUS_INFO_LENGTH_MISMATCH {
+			return nil, err
+		}
+		nextSize := uint32(len(buf)) * 2
+		if retLen+64*1024 > nextSize {
+			nextSize = retLen + 64*1024
+		}
+		if nextSize > maxBufSize {
+			return nil, errors.New("NtQuerySystemInformation buffer exceeded limit")
+		}
+		buf = make([]byte, nextSize)
+	}
+
+	minStruct := unsafe.Sizeof(windows.SYSTEM_PROCESS_INFORMATION{})
+	var out []ProcessInfo
+	offset := uintptr(0)
+	for offset+minStruct <= uintptr(len(buf)) {
+		spi := (*windows.SYSTEM_PROCESS_INFORMATION)(unsafe.Pointer(&buf[offset]))
+		pid := uint32(spi.UniqueProcessID)
+		name := spi.ImageName.String()
+		if name == "" && pid == 0 {
+			name = "[System Process]"
+		}
+		if filterLower == "" || strings.Contains(strings.ToLower(name), filterLower) {
+			out = append(out, ProcessInfo{
+				PID:     pid,
+				PPID:    uint32(spi.InheritedFromUniqueProcessID),
+				Name:    name,
+				MemMB:   uint64(spi.WorkingSetSize) / (1024 * 1024),
+				Threads: spi.NumberOfThreads,
+			})
+		}
+		if spi.NextEntryOffset == 0 {
+			break
+		}
+		next := offset + uintptr(spi.NextEntryOffset)
+		if next <= offset || next >= uintptr(len(buf)) {
+			break
+		}
+		offset = next
+	}
+	return out, nil
+}
+
+func listProcessesToolhelp(filterLower string) ([]ProcessInfo, error) {
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return nil, fmt.Errorf("CreateToolhelp32Snapshot: %w", err)
@@ -242,7 +370,6 @@ func (b *windowsBackend) ListProcesses(_ context.Context, filter string) ([]Proc
 		return nil, fmt.Errorf("Process32First: %w", err)
 	}
 
-	filterLower := strings.ToLower(strings.TrimSpace(filter))
 	var out []ProcessInfo
 	for {
 		name := windows.UTF16ToString(entry.ExeFile[:])
@@ -259,20 +386,16 @@ func (b *windowsBackend) ListProcesses(_ context.Context, filter string) ([]Proc
 			break
 		}
 	}
-
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].MemMB != out[j].MemMB {
-			return out[i].MemMB > out[j].MemMB
-		}
-		return out[i].PID < out[j].PID
-	})
 	return out, nil
 }
 
 // KillProcess terminates a Windows process by PID.
 func (b *windowsBackend) KillProcess(_ context.Context, pid uint32, _ bool) error {
-	if pid == 0 {
-		return errors.New("refusing to kill PID 0")
+	if pid == 0 || pid == 4 {
+		return fmt.Errorf("refusing to kill protected system PID %d", pid)
+	}
+	if pid == uint32(os.Getpid()) {
+		return errors.New("refusing to kill current process")
 	}
 	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
 	if err != nil {
@@ -289,9 +412,12 @@ func queryProcessMemMB(pid uint32) uint64 {
 	if pid == 0 {
 		return 0
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, pid)
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return 0
+		h, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, pid)
+		if err != nil {
+			return 0
+		}
 	}
 	defer windows.CloseHandle(h)
 	var pmc processMemoryCounters
@@ -303,12 +429,23 @@ func queryProcessMemMB(pid uint32) uint64 {
 	return uint64(pmc.WorkingSetSize) / (1024 * 1024)
 }
 
-func openClipboardWithRetry() error {
+func openClipboardWithRetry(ctx context.Context) error {
 	for i := 0; i < 10; i++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if r, _, _ := procOpenClipboard.Call(0); r != 0 {
 			return nil
 		}
-		time.Sleep(15 * time.Millisecond)
+		if ctx != nil {
+			if err := sleepCtx(ctx, 15*time.Millisecond); err != nil {
+				return err
+			}
+		} else {
+			time.Sleep(15 * time.Millisecond)
+		}
 	}
 	return errors.New("clipboard is busy (could not acquire OpenClipboard)")
 }
