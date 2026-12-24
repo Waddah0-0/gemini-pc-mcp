@@ -202,7 +202,6 @@ details[open]>summary::before {content:"−"}
 .cmd-copy:hover {background:#455587;color:white}
 .cmd-body :focus-visible {outline-color:white}
 pre {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;margin:0;max-width:100%}
-.prompt-sig {color:#adbeff}
 .tools-grid {max-height:min(480px,65vh);overflow:auto;margin-top:16px}
 .tool-item,.tool-item-top {display:grid;gap:14px;grid-template-columns:320px 1fr;align-items:baseline;font-size:15px}
 .tool-item {padding:12px}

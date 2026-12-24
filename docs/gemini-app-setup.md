@@ -4,13 +4,21 @@ This guide walks through pairing `gemini-pc-mcp` with the consumer Gemini web an
 
 ## Prerequisites
 
-- Windows 10 or 11 (x64 or arm64) running in an interactive desktop session (do not run as a Windows Session 0 service, because Session 0 cannot capture the desktop or inject input).
+- Windows 10 or 11 (x64 or arm64) in an interactive desktop session (do not run as a Windows Session 0 service, because Session 0 cannot capture the desktop or inject input), or Linux (x64 or arm64) in a logged-in X11 desktop session with XTEST and an EWMH-compatible window manager.
 - An HTTPS tunnel pointing at `127.0.0.1:8765`. Tailscale Funnel is recommended because it gives you a free permanent URL that does not rotate on restart.
 
 ## Step 1: start the server
 
+Windows (PowerShell):
+
 ```powershell
 .\bin\gemini-pc-mcp.exe start --tunnel tailscale
+```
+
+Linux/X11 (shell):
+
+```sh
+./bin/gemini-pc-mcp start --tunnel tailscale
 ```
 
 If this is your first time running Tailscale Funnel, `gemini-pc-mcp` will print a `https://login.tailscale.com/f/funnel?...` activation link. Open it, enable Funnel, and re-run the command.
@@ -23,14 +31,14 @@ Once running, note the two values printed in the terminal:
 ## Step 2: add the custom connector in Gemini
 
 1. Go to `https://gemini.google.com` on desktop.
-2. Open **Settings -> Connectors -> + Custom**.
+2. Open **Settings -> Connected Apps -> Custom apps** (or **Settings -> Connectors -> + Custom**, depending on your Gemini UI).
 3. Paste your Public MCP URL (`https://<your-pc>.<your-tailnet>.ts.net/mcp`) and click **Next**. Leave "Additional settings" empty because `gemini-pc-mcp` handles OAuth discovery (RFC 9728 and RFC 8414) and dynamic client registration (RFC 7591) automatically.
 4. A browser window will open your PC's consent screen. Check that the client says **Google** and the redirect host is `oauth-redirect.googleusercontent.com`.
 5. Enter the pairing PIN from your terminal and click **Approve Access** (or press Enter).
 6. Gemini redirects back, exchanges the authorization code with PKCE S256, fetches the tool list, and opens the **Save your custom app** dialog showing **PC Control** and all 30 tools.
 7. Click **Connect**.
 
-Because tokens are persisted locally (DPAPI-encrypted in `%LOCALAPPDATA%\gemini-pc-mcp\oauth_state.dat`) and rotated via refresh tokens, you do not need to re-pair after restarting `gemini-pc-mcp` as long as your public URL stays the same.
+Because tokens are persisted locally (DPAPI-encrypted in `%LOCALAPPDATA%\gemini-pc-mcp\oauth_state.dat` on Windows, or owner-only in `~/.config/gemini-pc-mcp/oauth_state.dat` on Linux) and refreshed via refresh tokens, you do not need to re-pair after restarting `gemini-pc-mcp` as long as your public URL stays the same.
 
 ## Step 3: use it in chat
 
@@ -57,4 +65,4 @@ If you update `gemini-pc-mcp` and new tools are added, open **Settings -> Connec
 - **"The MCP server could not be reached"**: check that your tunnel is still running and test `curl https://<your-url>/.well-known/oauth-protected-resource`. On ephemeral tunnels (like free `localhost.run` or `serveo`), the URL rotates or expires after a short window.
 - **"Couldn't save app (1003)"**: avoid putting reserved names like "Gemini" or "Google" in the custom connector display name. `gemini-pc-mcp` defaults its display title to `PC Control` to avoid this.
 - **"Account linking is required"**: the OAuth consent flow was denied, canceled, or timed out (pending auth requests expire after 5 minutes). Restart pairing from Gemini.
-- **Need to disconnect immediately**: press `Ctrl+C` in the terminal, click **Pause Remote Access** at `http://127.0.0.1:8765/ui`, or run `.\bin\gemini-pc-mcp.exe revoke`.
+- **Need to disconnect immediately**: press physical `Esc` on Windows to cancel active tool calls, press `Ctrl+C` in the terminal, click **Pause Remote Access** at `http://127.0.0.1:8765/ui`, or run `gemini-pc-mcp revoke`.

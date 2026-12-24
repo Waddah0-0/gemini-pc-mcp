@@ -14,11 +14,11 @@ Include steps to reproduce, the version (`gemini-pc-mcp version`), OS, and the a
 ## Scope
 
 In scope:
-- Authentication bypasses in `internal/auth` (OAuth 2.1, PKCE, RFC 8707 resource binding, pairing PIN gate, token revocation)
-- Loopback isolation bypasses on `/ui` or `/api/*`
-- DNS rebinding bypasses on `/mcp`
+- Authentication bypasses in `internal/auth` (OAuth 2.1, PKCE, RFC 8707 resource binding, pairing PIN lockout/gate, CIMD SSRF checks, token revocation)
+- Loopback isolation, CSRF, or clickjacking bypasses on `/ui` or `/api/*`
+- DNS rebinding or `Host` validation bypasses on `/mcp`, `/oauth/*`, or `/.well-known/*`
 - Policy profile or `allowed_paths`/`denied_paths` bypasses in `internal/policy`
-- Command/argument injection in `internal/platform` PowerShell helpers (`InspectUI`, `Notify`)
+- Command, argument, or symlink injection in `internal/platform` helpers (Windows PowerShell helpers for `InspectUI`, `Notify`, `PowerAction`, and Linux desktop helpers for `LaunchApp`, `RecyclePath`, `ClipboardGet`/`ClipboardSet`, `Notify`, `MediaControl`, `PowerAction`)
 
 Out of scope:
 - Intentional full-control behavior when running under `--profile full` with a valid authorized OAuth token (see [docs/security.md](docs/security.md))
