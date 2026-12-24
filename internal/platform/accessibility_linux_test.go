@@ -92,6 +92,14 @@ func TestATSPITargetWindowWhenRequested(t *testing.T) {
 	}
 }
 
+func testATSPIElement(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, interactiveOnly bool, query string) (UIElement, bool, error) {
+	states, err := atspiStates(ctx, conn, ref)
+	if err != nil {
+		return UIElement{}, false, err
+	}
+	return atspiElementWithStates(ctx, conn, ref, interactiveOnly, query, states)
+}
+
 func diagnoseATSPITargetWindow(t *testing.T, ctx context.Context, backend Platform, target *WindowInfo) {
 	t.Helper()
 	conn, err := connectATSPI(ctx)
@@ -116,7 +124,7 @@ func diagnoseATSPITargetWindow(t *testing.T, ctx context.Context, backend Platfo
 		states, stateErr := atspiStates(ctx, conn, child)
 		interfaces, interfaceErr := atspiInterfaces(ctx, conn, child)
 		rect, rectErr := atspiExtents(ctx, conn, child)
-		_, include, elementErr := atspiElement(ctx, conn, child, false, "")
+		_, include, elementErr := testATSPIElement(ctx, conn, child, false, "")
 		t.Logf("child %d: role=%q states=%v interfaces=%v rect=%+v included=%t errors=[%v %v %v %v %v]",
 			i, role, states, interfaces, rect, include, roleErr, stateErr, interfaceErr, rectErr, elementErr)
 	}
@@ -201,6 +209,34 @@ func TestATSPIInteractiveFilter(t *testing.T) {
 	}
 	if atspiInteractive("panel", nil, false) {
 		t.Fatal("non-action panel should not be interactive")
+	}
+	if !atspiInteractive("password text", nil, false) {
+		t.Fatal("password text should be interactive")
+	}
+}
+
+func TestATSPIRectOnScreenAndNormalization(t *testing.T) {
+	if atspiRectOnScreen(atspiRectangle{X: -10000, Y: -10000, Width: 100, Height: 30}) {
+		t.Fatal("off-screen negative rectangle should be rejected")
+	}
+	if !atspiRectOnScreen(atspiRectangle{X: -10, Y: 5, Width: 50, Height: 20}) {
+		t.Fatal("partially visible rectangle should be accepted")
+	}
+	if got := normalizeATSPIQuery("  Don\u2019t\t\nSave \u201CNow\u201D "); got != `don't save "now"` {
+		t.Fatalf("normalizeATSPIQuery() = %q", got)
+	}
+	if got := atspiControlType("\u00e9lement", false); got != "\u00c9lement" {
+		t.Fatalf("atspiControlType non-ASCII = %q, want %q", got, "\u00c9lement")
+	}
+}
+
+func TestAppendUniqueATSPINodesDedupesBeforeBudget(t *testing.T) {
+	visited := make(map[string]struct{})
+	dup := atspiObjectRef{BusName: "org.example.App", Path: "/dup"}
+	fresh := atspiObjectRef{BusName: "org.example.App", Path: "/fresh"}
+	nodes := appendUniqueATSPINodes(nil, []atspiObjectRef{dup, dup, fresh, dup}, 1, visited)
+	if len(nodes) != 2 {
+		t.Fatalf("unique node count = %d, want 2", len(nodes))
 	}
 }
 

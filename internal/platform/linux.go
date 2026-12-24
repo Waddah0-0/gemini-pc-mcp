@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -20,6 +22,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,13 +30,19 @@ import (
 	"github.com/jezek/xgb/xproto"
 )
 
+const maxLinuxClipboardBytes = 4 * 1024 * 1024
+
+var mountFieldUnescaper = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
+
 type linuxBackend struct {
-	smoothMouse bool
+	smoothMouse atomic.Bool
 }
 
 // New returns the Linux platform implementation.
 func New() Platform {
-	return &linuxBackend{smoothMouse: true}
+	b := &linuxBackend{}
+	b.smoothMouse.Store(true)
+	return b
 }
 
 func (b *linuxBackend) InitDPI() error {
@@ -76,26 +85,30 @@ func (b *linuxBackend) SystemInfo(_ context.Context) (*SystemInfo, error) {
 }
 
 func (b *linuxBackend) ClipboardGet(ctx context.Context) (string, error) {
-	if err := requireX11(); err != nil {
+	if err := requireX11Display(); err != nil {
 		return "", err
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "xclip", "-selection", "clipboard", "-out")
-	output, err := cmd.Output()
+	output, err := runCommandOutputLimited(ctx, 5*time.Second, maxLinuxClipboardBytes, "xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-out")
 	if err != nil {
-		return "", desktopCommandError("read clipboard (install xclip)", err)
+		if errors.Is(err, errOutputLimitExceeded) || errors.Is(err, exec.ErrNotFound) || ctx.Err() != nil {
+			return "", desktopCommandError("read clipboard (install xclip)", err)
+		}
+		// Some X11 selection holders only advertise STRING/TEXT instead of UTF8_STRING.
+		output, err = runCommandOutputLimited(ctx, 5*time.Second, maxLinuxClipboardBytes, "xclip", "-selection", "clipboard", "-out")
+		if err != nil {
+			return "", desktopCommandError("read clipboard (install xclip)", err)
+		}
 	}
 	return string(output), nil
 }
 
 func (b *linuxBackend) ClipboardSet(ctx context.Context, text string) error {
-	if err := requireX11(); err != nil {
+	if err := requireX11Display(); err != nil {
 		return err
 	}
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(cmdCtx, "xclip", "-selection", "clipboard", "-in")
+	cmd := exec.CommandContext(cmdCtx, "xclip", "-selection", "clipboard", "-t", "UTF8_STRING", "-in")
 	cmd.Stdin = bytes.NewBufferString(text)
 	if err := cmd.Run(); err != nil {
 		return desktopCommandError("write clipboard (install xclip)", err)
@@ -149,7 +162,7 @@ func (b *linuxBackend) ListProcesses(_ context.Context, filter string) ([]Proces
 }
 
 func (b *linuxBackend) KillProcess(_ context.Context, pid uint32, force bool) error {
-	if pid <= 1 {
+	if pid <= 1 || pid > math.MaxInt32 || int(pid) == os.Getpid() {
 		return fmt.Errorf("refusing to signal PID %d", pid)
 	}
 	process, err := os.FindProcess(int(pid))
@@ -167,34 +180,18 @@ func (b *linuxBackend) KillProcess(_ context.Context, pid uint32, force bool) er
 }
 
 func (b *linuxBackend) SetSmoothMouse(enabled bool) {
-	b.smoothMouse = enabled
+	b.smoothMouse.Store(enabled)
 }
 
 func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir string) error {
-	target = strings.TrimSpace(target)
-	if target == "" {
-		return errors.New("target is required")
-	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	var cmd *exec.Cmd
-	stat, statErr := os.Stat(target)
-	openWithDesktop := strings.Contains(target, "://") ||
-		(statErr == nil && (stat.IsDir() || !stat.Mode().IsRegular() || stat.Mode().Perm()&0o111 == 0))
-	if openWithDesktop {
-		cmd = exec.Command("xdg-open", "--", target)
-	} else {
-		parsedArgs, err := splitCommandArgs(args)
-		if err != nil {
-			return fmt.Errorf("parse application arguments: %w", err)
-		}
-		if statErr == nil && !filepath.IsAbs(target) && !strings.ContainsRune(target, filepath.Separator) {
-			target = "." + string(filepath.Separator) + target
-		}
-		cmd = exec.Command(target, parsedArgs...)
+	name, argv, err := linuxLaunchCommand(target, args, workingDir)
+	if err != nil {
+		return err
 	}
+	cmd := exec.Command(name, argv...)
 	if workingDir != "" {
 		cmd.Dir = workingDir
 	}
@@ -207,6 +204,74 @@ func (b *linuxBackend) LaunchApp(ctx context.Context, target, args, workingDir s
 		}
 	}()
 	return nil
+}
+
+func linuxLaunchCommand(target, args, workingDir string) (string, []string, error) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return "", nil, errors.New("target is required")
+	}
+	if strings.ContainsRune(target, 0) {
+		return "", nil, errors.New("target contains an invalid NUL byte")
+	}
+
+	if strings.Contains(target, "://") {
+		u, err := url.Parse(target)
+		if err != nil || u.Scheme == "" {
+			return "", nil, fmt.Errorf("invalid URL target %q", target)
+		}
+		scheme := strings.ToLower(u.Scheme)
+		switch scheme {
+		case "http", "https":
+			if u.Host == "" {
+				return "", nil, fmt.Errorf("URL target %q must include a host", target)
+			}
+		case "mailto":
+			if u.Opaque == "" && u.Path == "" {
+				return "", nil, fmt.Errorf("mailto target %q is empty", target)
+			}
+		case "file":
+			if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+				return "", nil, fmt.Errorf("remote file URL %q is not allowed", target)
+			}
+			if u.Path == "" || strings.ContainsRune(u.Path, 0) {
+				return "", nil, fmt.Errorf("invalid file URL target %q", target)
+			}
+		default:
+			return "", nil, fmt.Errorf("unsupported URI scheme %q in target", u.Scheme)
+		}
+		if strings.TrimSpace(args) != "" {
+			return "", nil, errors.New("arguments cannot be passed when opening a URL")
+		}
+		return "xdg-open", []string{u.String()}, nil
+	}
+
+	isPath := filepath.IsAbs(target) || strings.ContainsRune(target, filepath.Separator) || strings.HasPrefix(target, ".")
+	if isPath {
+		statTarget := target
+		if !filepath.IsAbs(statTarget) && strings.TrimSpace(workingDir) != "" {
+			statTarget = filepath.Join(workingDir, target)
+		}
+		stat, statErr := os.Stat(statTarget)
+		if statErr == nil && (stat.IsDir() || !stat.Mode().IsRegular() || stat.Mode().Perm()&0o111 == 0) {
+			if strings.TrimSpace(args) != "" {
+				return "", nil, errors.New("arguments cannot be passed when opening a document or directory")
+			}
+			openTarget := target
+			if strings.HasPrefix(openTarget, "-") {
+				openTarget = "." + string(filepath.Separator) + openTarget
+			}
+			return "xdg-open", []string{openTarget}, nil
+		}
+	} else if strings.HasPrefix(target, "-") {
+		return "", nil, fmt.Errorf("invalid application name %q", target)
+	}
+
+	parsedArgs, err := splitCommandArgs(args)
+	if err != nil {
+		return "", nil, fmt.Errorf("parse application arguments: %w", err)
+	}
+	return target, parsedArgs, nil
 }
 
 func (b *linuxBackend) Notify(ctx context.Context, title, message string) error {
@@ -244,7 +309,7 @@ func (b *linuxBackend) MediaControl(ctx context.Context, action string, steps in
 		if action == "volume_down" {
 			delta = fmt.Sprintf("%d%%-", steps*5)
 		}
-		return runDesktopCommand(ctx, "wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", delta)
+		return runDesktopCommand(ctx, "wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", delta)
 	default:
 		return fmt.Errorf("unsupported media_control action %q", action)
 	}
@@ -264,6 +329,15 @@ func (b *linuxBackend) RecyclePath(ctx context.Context, path string) error {
 	if _, err := os.Lstat(absPath); err != nil {
 		return err
 	}
+	sourceParent, err := filepath.EvalSymlinks(filepath.Dir(absPath))
+	if err != nil {
+		return fmt.Errorf("resolve source parent: %w", err)
+	}
+	resolvedSource := filepath.Join(sourceParent, filepath.Base(absPath))
+	if resolvedSource == string(filepath.Separator) {
+		return errors.New("refusing to move the filesystem root to trash")
+	}
+
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return fmt.Errorf("resolve home directory: %w", err)
@@ -275,37 +349,60 @@ func (b *linuxBackend) RecyclePath(ctx context.Context, path string) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return fmt.Errorf("create XDG data directory: %w", err)
 	}
-	trashDir, relativeRoot, err := linuxTrashDirectory(absPath, dataDir)
+	trashDir, relativeRoot, err := linuxTrashDirectory(resolvedSource, sourceParent, dataDir)
 	if err != nil {
 		return err
 	}
-	if pathContains(trashDir, absPath) {
+	if err := ensureOwnedTrashDir(trashDir); err != nil {
+		return err
+	}
+	resolvedTrashDir, err := filepath.EvalSymlinks(trashDir)
+	if err != nil {
+		return fmt.Errorf("resolve trash directory: %w", err)
+	}
+	if pathContains(resolvedTrashDir, resolvedSource) {
 		return errors.New("path is already inside the user trash")
 	}
-	if pathContains(absPath, trashDir) {
+	if pathContains(resolvedSource, resolvedTrashDir) {
 		return errors.New("cannot move a directory containing the user trash into itself")
 	}
-	filesDir := filepath.Join(trashDir, "files")
-	infoDir := filepath.Join(trashDir, "info")
+	filesDir := filepath.Join(resolvedTrashDir, "files")
+	infoDir := filepath.Join(resolvedTrashDir, "info")
 	for _, dir := range []string{filesDir, infoDir} {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("create trash directory: %w", err)
+		if err := ensureOwnedTrashDir(dir); err != nil {
+			return err
 		}
 	}
-	trashInfoPath, err := linuxTrashInfoPath(absPath, relativeRoot)
+	trashInfoPath, err := linuxTrashInfoPath(resolvedSource, relativeRoot)
 	if err != nil {
 		return err
 	}
 
-	random := make([]byte, 6)
-	if _, err := rand.Read(random); err != nil {
-		return fmt.Errorf("generate trash entry name: %w", err)
+	var name, infoPath, destPath string
+	var infoFile *os.File
+	for attempt := 0; attempt < 8; attempt++ {
+		random := make([]byte, 6)
+		if _, err := rand.Read(random); err != nil {
+			return fmt.Errorf("generate trash entry name: %w", err)
+		}
+		candidate := filepath.Base(resolvedSource) + "." + hex.EncodeToString(random)
+		candidateDest := filepath.Join(filesDir, candidate)
+		if _, statErr := os.Lstat(candidateDest); !errors.Is(statErr, os.ErrNotExist) {
+			continue
+		}
+		candidateInfo := filepath.Join(infoDir, candidate+".trashinfo")
+		f, openErr := os.OpenFile(candidateInfo, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrExist) {
+				continue
+			}
+			return fmt.Errorf("create trash metadata: %w", openErr)
+		}
+		name, infoPath, destPath, infoFile = candidate, candidateInfo, candidateDest, f
+		break
 	}
-	name := filepath.Base(absPath) + "." + hex.EncodeToString(random)
-	infoPath := filepath.Join(infoDir, name+".trashinfo")
-	infoFile, err := os.OpenFile(infoPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return fmt.Errorf("create trash metadata: %w", err)
+	if infoFile == nil {
+		return errors.New("could not allocate unique trash entry name")
 	}
 	_, writeErr := fmt.Fprintf(infoFile, "[Trash Info]\nPath=%s\nDeletionDate=%s\n", trashInfoPath, time.Now().Format("2006-01-02T15:04:05"))
 	closeErr := infoFile.Close()
@@ -321,9 +418,25 @@ func (b *linuxBackend) RecyclePath(ctx context.Context, path string) error {
 		_ = os.Remove(infoPath)
 		return err
 	}
-	if err := os.Rename(absPath, filepath.Join(filesDir, name)); err != nil {
+	if err := os.Rename(resolvedSource, destPath); err != nil {
 		_ = os.Remove(infoPath)
 		return fmt.Errorf("move path to user trash: %w", err)
+	}
+	_ = name
+	return nil
+}
+
+func ensureOwnedTrashDir(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("create trash directory %s: %w", dir, err)
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return fmt.Errorf("inspect trash directory %s: %w", dir, err)
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || int(stat.Uid) != os.Getuid() {
+		return fmt.Errorf("trash directory %s is not a directory owned by the current user", dir)
 	}
 	return nil
 }
@@ -343,11 +456,7 @@ func linuxTrashInfoPath(sourcePath, relativeRoot string) (string, error) {
 	return (&url.URL{Path: trashPath}).EscapedPath(), nil
 }
 
-func linuxTrashDirectory(sourcePath, dataDir string) (string, string, error) {
-	sourceParent, err := filepath.EvalSymlinks(filepath.Dir(sourcePath))
-	if err != nil {
-		return "", "", fmt.Errorf("resolve source parent: %w", err)
-	}
+func linuxTrashDirectory(resolvedSource, sourceParent, dataDir string) (string, string, error) {
 	sourceInfo, err := os.Stat(sourceParent)
 	if err != nil {
 		return "", "", fmt.Errorf("inspect source filesystem: %w", err)
@@ -369,20 +478,12 @@ func linuxTrashDirectory(sourcePath, dataDir string) (string, string, error) {
 	if err != nil {
 		return "", "", err
 	}
-	if sourcePath == mountRoot {
+	if resolvedSource == mountRoot {
 		return "", "", errors.New("cannot move a mounted filesystem root to trash")
 	}
 	trashDir := filepath.Join(mountRoot, fmt.Sprintf(".Trash-%d", os.Getuid()))
-	if err := os.Mkdir(trashDir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-		return "", "", fmt.Errorf("create volume trash at %s: %w", trashDir, err)
-	}
-	info, err := os.Lstat(trashDir)
-	if err != nil {
-		return "", "", fmt.Errorf("inspect volume trash: %w", err)
-	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 || int(stat.Uid) != os.Getuid() {
-		return "", "", fmt.Errorf("volume trash %s is not a directory owned by the current user", trashDir)
+	if err := ensureOwnedTrashDir(trashDir); err != nil {
+		return "", "", err
 	}
 	return trashDir, mountRoot, nil
 }
@@ -452,13 +553,59 @@ func openX11() (*xgb.Conn, *xproto.ScreenInfo, error) {
 	return conn, setup.DefaultScreen(conn), nil
 }
 
-func requireX11() error {
-	conn, _, err := openX11()
-	if err != nil {
-		return err
+var errOutputLimitExceeded = errors.New("command output exceeded size limit")
+
+func requireX11Display() error {
+	if strings.TrimSpace(os.Getenv("DISPLAY")) == "" {
+		return errors.New("X11 DISPLAY is not set; desktop control requires an active X11 session")
 	}
-	conn.Close()
 	return nil
+}
+
+func runCommandOutputLimited(ctx context.Context, timeout time.Duration, limit int64, name string, args ...string) ([]byte, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, name, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+	if int64(len(data)) > limit {
+		cancel()
+		_ = cmd.Wait()
+		return nil, fmt.Errorf("%w (%d bytes)", errOutputLimitExceeded, limit)
+	}
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if waitErr != nil {
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return nil, fmt.Errorf("%w: %s", waitErr, msg)
+		}
+		return nil, waitErr
+	}
+	return data, nil
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func runDesktopCommand(ctx context.Context, name string, args ...string) error {
@@ -548,10 +695,12 @@ func linuxDisks() []DiskInfo {
 		return nil
 	}
 	skip := map[string]bool{
-		"autofs": true, "cgroup": true, "cgroup2": true, "configfs": true,
-		"debugfs": true, "devpts": true, "devtmpfs": true, "fusectl": true,
-		"mqueue": true, "proc": true, "pstore": true, "securityfs": true,
-		"sysfs": true, "tmpfs": true,
+		"autofs": true, "binfmt_misc": true, "bpf": true, "cgroup": true, "cgroup2": true,
+		"configfs": true, "debugfs": true, "devpts": true, "devtmpfs": true, "efivarfs": true,
+		"fuse.gvfsd-fuse": true, "fuse.portal": true, "fusectl": true, "hugetlbfs": true,
+		"mqueue": true, "nsfs": true, "overlay": true, "proc": true, "pstore": true,
+		"ramfs": true, "rpc_pipefs": true, "securityfs": true, "squashfs": true,
+		"sysfs": true, "tmpfs": true, "tracefs": true,
 	}
 	seen := make(map[string]bool)
 	var disks []DiskInfo
@@ -566,11 +715,12 @@ func linuxDisks() []DiskInfo {
 		}
 		seen[mountPath] = true
 		var stat syscall.Statfs_t
-		if err := syscall.Statfs(mountPath, &stat); err != nil {
+		if err := syscall.Statfs(mountPath, &stat); err != nil || stat.Bsize <= 0 {
 			continue
 		}
-		total := uint64(stat.Blocks) * uint64(stat.Bsize)
-		free := uint64(stat.Bavail) * uint64(stat.Bsize)
+		bsize := uint64(stat.Bsize)
+		total := uint64(stat.Blocks) * bsize
+		free := uint64(stat.Bavail) * bsize
 		disks = append(disks, DiskInfo{
 			Path:    mountPath,
 			TotalGB: round1(float64(total) / (1024 * 1024 * 1024)),
@@ -581,8 +731,7 @@ func linuxDisks() []DiskInfo {
 }
 
 func unescapeMountField(field string) string {
-	replacer := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`)
-	return replacer.Replace(field)
+	return mountFieldUnescaper.Replace(field)
 }
 
 func pathContains(parent, target string) bool {

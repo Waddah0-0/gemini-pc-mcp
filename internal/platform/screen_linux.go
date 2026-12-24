@@ -36,23 +36,25 @@ func (b *linuxBackend) ListDisplays(ctx context.Context) ([]DisplayInfo, error) 
 }
 
 func x11Displays(conn *xgb.Conn, screen *xproto.ScreenInfo) ([]DisplayInfo, error) {
+	fallback := []DisplayInfo{{
+		Index: 0, Name: "X11 screen", Primary: true,
+		Width: int(screen.WidthInPixels), Height: int(screen.HeightInPixels), ScaleFactor: 1,
+	}}
 	if err := randr.Init(conn); err != nil {
-		return []DisplayInfo{{
-			Index: 0, Name: "X11 screen", Primary: true,
-			Width: int(screen.WidthInPixels), Height: int(screen.HeightInPixels), ScaleFactor: 1,
-		}}, nil
+		return fallback, nil
 	}
 	reply, err := randr.GetMonitors(conn, screen.Root, true).Reply()
-	if err != nil {
-		return nil, fmt.Errorf("query X11 monitors: %w", err)
+	if err != nil || len(reply.Monitors) == 0 {
+		return fallback, nil
 	}
-	if len(reply.Monitors) == 0 {
-		return nil, errors.New("X11 reports no active monitors")
+	nameCookies := make([]xproto.GetAtomNameCookie, len(reply.Monitors))
+	for i, monitor := range reply.Monitors {
+		nameCookies[i] = xproto.GetAtomName(conn, monitor.Name)
 	}
 	displays := make([]DisplayInfo, 0, len(reply.Monitors))
-	for _, monitor := range reply.Monitors {
+	for i, monitor := range reply.Monitors {
 		name := "X11 monitor"
-		if atomName, err := xproto.GetAtomName(conn, monitor.Name).Reply(); err == nil {
+		if atomName, err := nameCookies[i].Reply(); err == nil && atomName.Name != "" {
 			name = atomName.Name
 		}
 		displays = append(displays, DisplayInfo{
@@ -227,10 +229,10 @@ func decodeX11Image(conn *xgb.Conn, screen *xproto.ScreenInfo, visualID xproto.V
 	if visualID == 0 {
 		visualID = screen.RootVisual
 	}
-	for _, depth := range screen.AllowedDepths {
-		for i := range depth.Visuals {
-			if depth.Visuals[i].VisualId == visualID {
-				visual = &depth.Visuals[i]
+	for _, allowed := range screen.AllowedDepths {
+		for i := range allowed.Visuals {
+			if allowed.Visuals[i].VisualId == visualID {
+				visual = &allowed.Visuals[i]
 				break
 			}
 		}
@@ -248,11 +250,53 @@ func decodeX11Image(conn *xgb.Conn, screen *xproto.ScreenInfo, visualID xproto.V
 	}
 
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	decodeX11Pixels(
+		img.Pix, data, width, height, stride, bytesPerPixel,
+		setup.ImageByteOrder == xproto.ImageOrderLSBFirst,
+		visual.RedMask, visual.GreenMask, visual.BlueMask,
+	)
+	return img, nil
+}
+
+func decodeX11Pixels(dst, data []byte, width, height, stride, bytesPerPixel int, lsbFirst bool, redMask, greenMask, blueMask uint32) {
+	dstStride := width * 4
+	if lsbFirst && bytesPerPixel == 4 && redMask == 0x00ff0000 && greenMask == 0x0000ff00 && blueMask == 0x000000ff {
+		for y := 0; y < height; y++ {
+			srcRow := data[y*stride : y*stride+width*4]
+			dstRow := dst[y*dstStride : y*dstStride+dstStride]
+			for x := 0; x < dstStride; x += 4 {
+				dstRow[x] = srcRow[x+2]
+				dstRow[x+1] = srcRow[x+1]
+				dstRow[x+2] = srcRow[x]
+				dstRow[x+3] = 255
+			}
+		}
+		return
+	}
+	if lsbFirst && bytesPerPixel == 4 && redMask == 0x000000ff && greenMask == 0x0000ff00 && blueMask == 0x00ff0000 {
+		for y := 0; y < height; y++ {
+			srcRow := data[y*stride : y*stride+width*4]
+			dstRow := dst[y*dstStride : y*dstStride+dstStride]
+			for x := 0; x < dstStride; x += 4 {
+				dstRow[x] = srcRow[x]
+				dstRow[x+1] = srcRow[x+1]
+				dstRow[x+2] = srcRow[x+2]
+				dstRow[x+3] = 255
+			}
+		}
+		return
+	}
+
+	rShift, rMax := maskShiftMax(redMask)
+	gShift, gMax := maskShiftMax(greenMask)
+	bShift, bMax := maskShiftMax(blueMask)
 	for y := 0; y < height; y++ {
+		srcBase := y * stride
+		dstBase := y * dstStride
 		for x := 0; x < width; x++ {
-			offset := y*stride + x*bytesPerPixel
+			offset := srcBase + x*bytesPerPixel
 			var pixel uint32
-			if setup.ImageByteOrder == xproto.ImageOrderLSBFirst {
+			if lsbFirst {
 				for i := 0; i < bytesPerPixel; i++ {
 					pixel |= uint32(data[offset+i]) << (8 * i)
 				}
@@ -261,10 +305,32 @@ func decodeX11Image(conn *xgb.Conn, screen *xproto.ScreenInfo, visualID xproto.V
 					pixel = pixel<<8 | uint32(data[offset+i])
 				}
 			}
-			img.SetRGBA(x, y, colorFromX11Pixel(pixel, visual.RedMask, visual.GreenMask, visual.BlueMask))
+			di := dstBase + x*4
+			dst[di] = scaleX11Component(pixel, redMask, rShift, rMax)
+			dst[di+1] = scaleX11Component(pixel, greenMask, gShift, gMax)
+			dst[di+2] = scaleX11Component(pixel, blueMask, bShift, bMax)
+			dst[di+3] = 255
 		}
 	}
-	return img, nil
+}
+
+func maskShiftMax(mask uint32) (uint, uint64) {
+	if mask == 0 {
+		return 0, 0
+	}
+	shift := uint(bits.TrailingZeros32(mask))
+	return shift, uint64(mask >> shift)
+}
+
+func scaleX11Component(pixel, mask uint32, shift uint, maxValue uint64) uint8 {
+	if maxValue == 0 {
+		return 0
+	}
+	value := uint64((pixel & mask) >> shift)
+	if maxValue == 255 {
+		return uint8(value)
+	}
+	return uint8((value*255 + maxValue/2) / maxValue)
 }
 
 func colorFromX11Pixel(pixel, redMask, greenMask, blueMask uint32) color.RGBA {

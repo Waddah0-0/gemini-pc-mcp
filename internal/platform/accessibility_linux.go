@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/godbus/dbus/v5"
 )
@@ -127,11 +129,27 @@ func findATSPIWindow(ctx context.Context, conn *dbus.Conn, target WindowInfo) (a
 	}
 
 	var matchingApps []atspiObjectRef
+	matchedSet := make(map[string]struct{})
 	if target.PID != 0 {
-		for _, app := range apps {
-			pid, err := atspiConnectionPID(ctx, conn, app.BusName)
-			if err == nil && pid == target.PID {
+		pids := make([]uint32, len(apps))
+		sem := make(chan struct{}, atspiMaxConcurrentNodes)
+		var wg sync.WaitGroup
+		for i, app := range apps {
+			wg.Add(1)
+			go func(idx int, busName string) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				if pid, err := atspiConnectionPID(ctx, conn, busName); err == nil {
+					pids[idx] = pid
+				}
+			}(i, app.BusName)
+		}
+		wg.Wait()
+		for i, app := range apps {
+			if pids[i] == target.PID {
 				matchingApps = append(matchingApps, app)
+				matchedSet[atspiNodeKey(app)] = struct{}{}
 			}
 		}
 	}
@@ -146,13 +164,28 @@ func findATSPIWindow(ctx context.Context, conn *dbus.Conn, target WindowInfo) (a
 			}
 		}
 	}
-	if ref, ok := bestATSPIWindow(ctx, conn, apps, target, true); ok {
-		return ref, nil
+	remainingApps := apps
+	if len(matchedSet) > 0 {
+		remainingApps = make([]atspiObjectRef, 0, len(apps)-len(matchedSet))
+		for _, app := range apps {
+			if _, seen := matchedSet[atspiNodeKey(app)]; !seen {
+				remainingApps = append(remainingApps, app)
+			}
+		}
+	}
+	if len(remainingApps) > 0 {
+		if ref, ok := bestATSPIWindow(ctx, conn, remainingApps, target, true); ok {
+			return ref, nil
+		}
 	}
 	return atspiObjectRef{}, fmt.Errorf(
 		"no AT-SPI window matched X11 window %q (pid %d); ensure the target application exposes its accessibility tree",
 		target.Title, target.PID,
 	)
+}
+
+func atspiNodeKey(ref atspiObjectRef) string {
+	return ref.BusName + "\x00" + string(ref.Path)
 }
 
 func atspiConnectionPID(ctx context.Context, conn *dbus.Conn, busName string) (uint32, error) {
@@ -162,20 +195,45 @@ func atspiConnectionPID(ctx context.Context, conn *dbus.Conn, busName string) (u
 }
 
 func bestATSPIWindow(ctx context.Context, conn *dbus.Conn, apps []atspiObjectRef, target WindowInfo, requireTitleMatch bool) (atspiObjectRef, bool) {
+	type appBest struct {
+		ref   atspiObjectRef
+		score int
+	}
+	results := make([]appBest, len(apps))
+	sem := make(chan struct{}, atspiMaxConcurrentNodes)
+	var wg sync.WaitGroup
+	for i, app := range apps {
+		wg.Add(1)
+		go func(idx int, app atspiObjectRef) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			children, err := atspiChildren(ctx, conn, app)
+			candidates := children
+			if err != nil || len(candidates) == 0 {
+				candidates = []atspiObjectRef{app}
+			}
+			localBest := appBest{}
+			for _, candidate := range candidates {
+				if ctx.Err() != nil {
+					break
+				}
+				score, err := atspiWindowScore(ctx, conn, candidate, target, requireTitleMatch)
+				if err == nil && score > localBest.score {
+					localBest = appBest{ref: candidate, score: score}
+				}
+			}
+			results[idx] = localBest
+		}(i, app)
+	}
+	wg.Wait()
+
 	bestScore := 0
 	var best atspiObjectRef
-	for _, app := range apps {
-		children, err := atspiChildren(ctx, conn, app)
-		candidates := children
-		if err != nil || len(candidates) == 0 {
-			candidates = []atspiObjectRef{app}
-		}
-		for _, candidate := range candidates {
-			score, err := atspiWindowScore(ctx, conn, candidate, target, requireTitleMatch)
-			if err == nil && score > bestScore {
-				bestScore = score
-				best = candidate
-			}
+	for _, r := range results {
+		if r.score > bestScore {
+			bestScore = r.score
+			best = r.ref
 		}
 	}
 	return best, bestScore > 0
@@ -194,9 +252,27 @@ func atspiWindowScore(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, 
 	return atspiWindowScoreValue(name, target, rect, requireTitleMatch), nil
 }
 
+var atspiQuoteReplacer = strings.NewReplacer(
+	"\u2018", "'",
+	"\u2019", "'",
+	"\u201C", `"`,
+	"\u201D", `"`,
+	"\u2013", "-",
+	"\u2014", "-",
+)
+
+func normalizeATSPIQuery(s string) string {
+	s = strings.ToLower(atspiQuoteReplacer.Replace(s))
+	fields := strings.Fields(s)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.Join(fields, " ")
+}
+
 func atspiWindowScoreValue(name string, target WindowInfo, rect *atspiRectangle, requireTitleMatch bool) int {
-	name = strings.ToLower(strings.TrimSpace(name))
-	title := strings.ToLower(strings.TrimSpace(target.Title))
+	name = normalizeATSPIQuery(name)
+	title := normalizeATSPIQuery(target.Title)
 	score := 0
 	switch {
 	case name != "" && title != "" && name == title:
@@ -241,10 +317,10 @@ func inspectATSPIDescendants(ctx context.Context, conn *dbus.Conn, root atspiObj
 	if err != nil {
 		return nil, fmt.Errorf("read AT-SPI window children: %w", err)
 	}
-	nodes := appendATSPINodes(nil, queue, 1)
 	visited := make(map[string]struct{})
+	nodes := appendUniqueATSPINodes(nil, queue, 1, visited)
 	results := make([]UIElement, 0, min(maxElements, 64))
-	query := strings.ToLower(strings.TrimSpace(opts.Query))
+	query := normalizeATSPIQuery(opts.Query)
 
 	for cursor := 0; cursor < len(nodes); {
 		if err := ctx.Err(); err != nil {
@@ -257,11 +333,6 @@ func inspectATSPIDescendants(ctx context.Context, conn *dbus.Conn, root atspiObj
 		nodeResults := make([]atspiNodeResult, len(batch))
 		var workers sync.WaitGroup
 		for i, node := range batch {
-			key := node.ref.BusName + string(node.ref.Path)
-			if _, ok := visited[key]; ok {
-				continue
-			}
-			visited[key] = struct{}{}
 			workers.Add(1)
 			go func(index int, node atspiTreeNode) {
 				defer workers.Done()
@@ -281,7 +352,7 @@ func inspectATSPIDescendants(ctx context.Context, conn *dbus.Conn, root atspiObj
 				}
 			}
 			if nodeResult.childrenErr == nil {
-				nodes = appendATSPINodes(nodes, nodeResult.children, nodeResult.depth+1)
+				nodes = appendUniqueATSPINodes(nodes, nodeResult.children, nodeResult.depth+1, visited)
 			}
 		}
 	}
@@ -321,6 +392,26 @@ func inspectATSPINode(ctx context.Context, conn *dbus.Conn, node atspiTreeNode, 
 	return result
 }
 
+func appendUniqueATSPINodes(nodes []atspiTreeNode, children []atspiObjectRef, depth int, visited map[string]struct{}) []atspiTreeNode {
+	remaining := atspiMaxVisitedNodes - len(nodes)
+	if remaining <= 0 || len(children) == 0 {
+		return nodes
+	}
+	unique := make([]atspiObjectRef, 0, min(len(children), remaining))
+	for _, child := range children {
+		if len(unique) >= remaining {
+			break
+		}
+		key := atspiNodeKey(child)
+		if _, seen := visited[key]; seen {
+			continue
+		}
+		visited[key] = struct{}{}
+		unique = append(unique, child)
+	}
+	return appendATSPINodes(nodes, unique, depth)
+}
+
 func appendATSPINodes(nodes []atspiTreeNode, children []atspiObjectRef, depth int) []atspiTreeNode {
 	remaining := atspiMaxVisitedNodes - len(nodes)
 	if remaining <= 0 {
@@ -340,38 +431,62 @@ type atspiChildrenResult struct {
 	err      error
 }
 
-func atspiElement(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, interactiveOnly bool, query string) (UIElement, bool, error) {
-	states, err := atspiStates(ctx, conn, ref)
-	if err != nil {
-		return UIElement{}, false, err
-	}
-	return atspiElementWithStates(ctx, conn, ref, interactiveOnly, query, states)
-}
-
 func atspiElementWithStates(ctx context.Context, conn *dbus.Conn, ref atspiObjectRef, interactiveOnly bool, query string, states []uint32) (UIElement, bool, error) {
 	if !atspiTraversable(states) {
 		return UIElement{}, false, nil
 	}
 
-	data, match, err := readATSPIElementData(ctx, conn, ref, query)
-	if err != nil || !match {
-		return UIElement{}, false, err
+	var data atspiElementDetails
+	var editable bool
+	if interactiveOnly && query == "" {
+		// Skip GetAll(Properties) on non-interactive containers before fetching labels.
+		var interfacesErr error
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			data.interfaces, interfacesErr = atspiInterfaces(ctx, conn, ref)
+		})
+		role, roleErr := atspiRoleName(ctx, conn, ref)
+		wg.Wait()
+		if err := errors.Join(interfacesErr, roleErr); err != nil {
+			return UIElement{}, false, err
+		}
+		data.role = role
+		if !containsString(data.interfaces, atspiComponentInterface) {
+			return UIElement{}, false, nil
+		}
+		editable = containsString(data.interfaces, atspiEditableInterface) || atspiHasState(states, atspiStateEditable)
+		if !atspiInteractive(data.role, data.interfaces, editable) {
+			return UIElement{}, false, nil
+		}
+		props, err := atspiProperties(ctx, conn, ref)
+		if err != nil {
+			return UIElement{}, false, err
+		}
+		data.properties = props
+	} else {
+		var match bool
+		var err error
+		data, match, err = readATSPIElementData(ctx, conn, ref, query)
+		if err != nil || !match {
+			return UIElement{}, false, err
+		}
+		if !containsString(data.interfaces, atspiComponentInterface) {
+			return UIElement{}, false, nil
+		}
+		editable = containsString(data.interfaces, atspiEditableInterface) || atspiHasState(states, atspiStateEditable)
+		if interactiveOnly && !atspiInteractive(data.role, data.interfaces, editable) {
+			return UIElement{}, false, nil
+		}
 	}
+
 	name := atspiStringProperty(data.properties, "Name")
 	automationID := atspiStringProperty(data.properties, "AccessibleId")
-	if !containsString(data.interfaces, atspiComponentInterface) {
-		return UIElement{}, false, nil
-	}
-	editable := containsString(data.interfaces, atspiEditableInterface) || atspiHasState(states, atspiStateEditable)
-	if interactiveOnly && !atspiInteractive(data.role, data.interfaces, editable) {
-		return UIElement{}, false, nil
-	}
 	if !interactiveOnly && name == "" && automationID == "" {
 		return UIElement{}, false, nil
 	}
 
 	rect, err := atspiExtents(ctx, conn, ref)
-	if err != nil || rect.Width <= 1 || rect.Height <= 1 {
+	if err != nil || !atspiRectOnScreen(rect) {
 		return UIElement{}, false, err
 	}
 	x, y, width, height := int(rect.X), int(rect.Y), int(rect.Width), int(rect.Height)
@@ -387,6 +502,10 @@ func atspiElementWithStates(ctx context.Context, conn *dbus.Conn, ref atspiObjec
 		CenterY:      y + height/2,
 		Enabled:      atspiHasState(states, atspiStateEnabled) || atspiHasState(states, atspiStateSensitive),
 	}, true, nil
+}
+
+func atspiRectOnScreen(rect atspiRectangle) bool {
+	return rect.Width > 1 && rect.Height > 1 && rect.X+rect.Width > 0 && rect.Y+rect.Height > 0
 }
 
 type atspiElementDetails struct {
@@ -410,9 +529,10 @@ func readATSPIElementData(ctx context.Context, conn *dbus.Conn, ref atspiObjectR
 		if propertiesErr != nil {
 			return data, false, propertiesErr
 		}
-		name := atspiStringProperty(data.properties, "Name")
-		id := atspiStringProperty(data.properties, "AccessibleId")
-		if !strings.Contains(strings.ToLower(name), query) && !strings.Contains(strings.ToLower(id), query) {
+		name := normalizeATSPIQuery(atspiStringProperty(data.properties, "Name"))
+		id := normalizeATSPIQuery(atspiStringProperty(data.properties, "AccessibleId"))
+		normQuery := normalizeATSPIQuery(query)
+		if !strings.Contains(name, normQuery) && !strings.Contains(id, normQuery) {
 			return data, false, nil
 		}
 	}
@@ -506,7 +626,7 @@ func atspiInteractive(role string, interfaces []string, editable bool) bool {
 	}
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "push button", "toggle button", "check box", "radio button", "combo box",
-		"entry", "link", "menu item", "page tab", "list item", "tree item",
+		"entry", "password text", "link", "menu item", "page tab", "list item", "tree item",
 		"slider", "spin button", "switch", "table cell":
 		return true
 	default:
@@ -552,8 +672,8 @@ func atspiControlType(role string, editable bool) string {
 	default:
 		words := strings.Fields(strings.ToLower(strings.TrimSpace(role)))
 		for i, word := range words {
-			if len(word) > 0 {
-				words[i] = strings.ToUpper(word[:1]) + word[1:]
+			if r, size := utf8.DecodeRuneInString(word); size > 0 {
+				words[i] = string(unicode.ToUpper(r)) + word[size:]
 			}
 		}
 		return strings.Join(words, "")
