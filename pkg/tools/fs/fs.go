@@ -19,6 +19,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
 	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
 )
 
@@ -399,6 +400,12 @@ func registerList(srv *mcp.Server, deps tools.Dependencies) {
 			if p == root {
 				return nil
 			}
+			if err := deps.Policy.CheckPath(p, false); err != nil {
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			rel, _ := filepath.Rel(root, p)
 			depth := strings.Count(rel, string(filepath.Separator)) + 1
 			if !in.IncludeHidden && strings.HasPrefix(d.Name(), ".") {
@@ -504,6 +511,14 @@ func registerSearch(srv *mcp.Server, deps tools.Dependencies) {
 		walkErr := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return nil
+			}
+			if p != root {
+				if err := deps.Policy.CheckPath(p, false); err != nil {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
 			}
 			if d.IsDir() {
 				if skipDirs[d.Name()] {
@@ -622,7 +637,7 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 			if err != nil {
 				return fsManageOutput{}, err
 			}
-			if err := deps.Policy.CheckPath(absSrc, true); err != nil {
+			if err := deps.Policy.CheckPathTree(absSrc, true); err != nil {
 				return fsManageOutput{}, err
 			}
 			if err := deps.Policy.CheckPath(absDst, true); err != nil {
@@ -650,13 +665,13 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 			if err := deps.Policy.CheckPath(absDst, true); err != nil {
 				return fsManageOutput{}, err
 			}
-			if err := copyPath(absSrc, absDst, in.Recursive); err != nil {
+			if err := copyPath(deps.Policy, absSrc, absDst, in.Recursive); err != nil {
 				return fsManageOutput{}, err
 			}
 			return fsManageOutput{Action: action, Path: absSrc, Dest: absDst, Status: "copied"}, nil
 
 		case "delete":
-			if err := deps.Policy.CheckPath(absSrc, true); err != nil {
+			if err := deps.Policy.CheckPathTree(absSrc, true); err != nil {
 				return fsManageOutput{}, err
 			}
 			useRecycle := runtime.GOOS == "windows" || runtime.GOOS == "linux"
@@ -693,7 +708,7 @@ func registerManage(srv *mcp.Server, deps tools.Dependencies) {
 	})
 }
 
-func copyPath(src, dst string, recursive bool) error {
+func copyPath(pol *policy.Engine, src, dst string, recursive bool) error {
 	info, err := os.Stat(src)
 	if err != nil {
 		return err
@@ -708,8 +723,14 @@ func copyPath(src, dst string, recursive bool) error {
 		if err != nil {
 			return err
 		}
+		if err := pol.CheckPath(p, false); err != nil {
+			return err
+		}
 		rel, _ := filepath.Rel(src, p)
 		target := filepath.Join(dst, rel)
+		if err := pol.CheckPath(target, true); err != nil {
+			return err
+		}
 		if d.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}

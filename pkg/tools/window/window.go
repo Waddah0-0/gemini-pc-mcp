@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -113,14 +114,41 @@ func registerAppLaunch(srv *mcp.Server, deps tools.Dependencies) {
 			OpenWorldHint:   tools.BoolPtr(true),
 		},
 	}, func(ctx context.Context, in appLaunchInput) (appLaunchOutput, error) {
-		if in.Target == "" {
+		target := strings.TrimSpace(in.Target)
+		if target == "" {
 			return appLaunchOutput{}, errors.New("target is required")
 		}
-		if err := deps.Platform.LaunchApp(ctx, in.Target, in.Args, in.WorkingDir); err != nil {
+		cmdLine := strings.TrimSpace(target + " " + in.Args)
+		if err := deps.Policy.CheckCommand(cmdLine); err != nil {
 			return appLaunchOutput{}, err
 		}
-		return appLaunchOutput{Target: in.Target, Status: "launched"}, nil
+		if strings.TrimSpace(in.WorkingDir) != "" {
+			if err := deps.Policy.CheckPath(in.WorkingDir, false); err != nil {
+				return appLaunchOutput{}, err
+			}
+		}
+		if looksLikeLocalPath(target) {
+			if err := deps.Policy.CheckPath(target, false); err != nil {
+				return appLaunchOutput{}, err
+			}
+		}
+		if err := deps.Platform.LaunchApp(ctx, target, in.Args, in.WorkingDir); err != nil {
+			return appLaunchOutput{}, err
+		}
+		return appLaunchOutput{Target: target, Status: "launched"}, nil
 	})
+}
+
+func looksLikeLocalPath(target string) bool {
+	lower := strings.ToLower(target)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
+		return false
+	}
+	if strings.ContainsAny(target, `/\`) || strings.HasPrefix(target, ".") {
+		return true
+	}
+	// Windows drive-letter path (e.g. C:foo)
+	return len(target) >= 2 && target[1] == ':' && ((target[0] >= 'a' && target[0] <= 'z') || (target[0] >= 'A' && target[0] <= 'Z'))
 }
 
 func registerResources(srv *mcp.Server, deps tools.Dependencies) {

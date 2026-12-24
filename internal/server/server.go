@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -69,8 +70,12 @@ func RunStdio(ctx context.Context, srv *mcp.Server) error {
 func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine) http.Handler {
 	mux := http.NewServeMux()
 
-	// 1. OAuth 2.1 + RFC 9728 / RFC 8414 discovery endpoints.
-	authSrv.RegisterRoutes(mux)
+	// 1. OAuth 2.1 + RFC 9728 / RFC 8414 discovery endpoints (protected against DNS rebinding).
+	oauthMux := http.NewServeMux()
+	authSrv.RegisterRoutes(oauthMux)
+	oauthHandler := allowedHostMiddleware(authSrv, oauthMux)
+	mux.Handle("/.well-known/", oauthHandler)
+	mux.Handle("/oauth/", oauthHandler)
 
 	// 2. Streamable HTTP MCP endpoint protected by OAuth 2.1 Bearer verification + strict Host allowlist.
 	// DisableLocalhostProtection is set because tunnels (ngrok/cloudflared/tailscale/serveo) deliver
@@ -101,6 +106,8 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 	// 4. Local-only admin dashboard and control APIs (strictly blocked through any tunnel).
 	mux.Handle("/ui", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
 		_, _ = w.Write([]byte(localDashboardHTML))
 	})))
 
@@ -135,10 +142,14 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if !hasLocalAPIHeader(r) {
+			http.Error(w, "forbidden: missing X-Requested-With header", http.StatusForbidden)
+			return
+		}
 		var req struct {
 			Paused bool `json:"paused"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
@@ -150,6 +161,10 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 	mux.Handle("/api/revoke", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !hasLocalAPIHeader(r) {
+			http.Error(w, "forbidden: missing X-Requested-With header", http.StatusForbidden)
 			return
 		}
 		if err := authSrv.Store().RevokeAll(); err != nil {
@@ -259,15 +274,44 @@ func allowedHostMiddleware(authSrv *auth.Server, next http.Handler) http.Handler
 	})
 }
 
-// loopbackOnly ensures admin endpoints can NEVER be accessed via ngrok/cloudflared/reverse proxies.
+// loopbackOnly ensures admin endpoints can NEVER be accessed via ngrok/cloudflared/reverse proxies
+// or via cross-origin requests from untrusted browser tabs.
 func loopbackOnly(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if !isDirectLoopback(r) {
+		if !isDirectLoopback(r) || !isSameOriginLoopback(r) {
 			http.Error(w, "forbidden: local dashboard is only accessible directly on 127.0.0.1", http.StatusForbidden)
 			return
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func hasLocalAPIHeader(r *http.Request) bool {
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Requested-With")), "gemini-pc-mcp")
+}
+
+func isSameOriginLoopback(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		// Permit top-level navigation to /ui from external links (e.g. README/docs),
+		// while blocking cross-site requests to all /api/* endpoints.
+		mode := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Mode")))
+		dest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest")))
+		isTopLevelUINav := r.Method == http.MethodGet && r.URL.Path == "/ui" &&
+			(mode == "" || mode == "navigate") && (dest == "" || dest == "document")
+		if !isTopLevelUINav {
+			return false
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+			return false
+		}
+		if !strings.EqualFold(u.Host, r.Host) {
+			return false
+		}
+	}
+	return true
 }
 
 func isDirectLoopback(r *http.Request) bool {
@@ -520,12 +564,12 @@ async function refresh() {
 }
 
 async function togglePause() {
-  await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ paused: !paused }) });
+  await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'}, body: JSON.stringify({ paused: !paused }) });
   refresh();
 }
 async function revokeAll() {
   if (!confirm('Revoke all paired clients and tokens?')) return;
-  await fetch('/api/revoke', { method: 'POST' });
+  await fetch('/api/revoke', { method: 'POST', headers: {'X-Requested-With':'gemini-pc-mcp'} });
   refresh();
 }
 refresh();
