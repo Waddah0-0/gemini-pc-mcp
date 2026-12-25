@@ -7,11 +7,11 @@
   var CACHE_TTL_MS = 10 * 60 * 1000;
   var THEME_KEY = "gemini-pc-mcp-theme";
 
-  var FALLBACK_TAG = "v0.3.3";
-  var FALLBACK_WIN_AMD64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_windows_amd64.zip";
-  var FALLBACK_WIN_ARM64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_windows_arm64.zip";
-  var FALLBACK_LINUX_AMD64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_linux_amd64.tar.gz";
-  var FALLBACK_LINUX_ARM64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_linux_arm64.tar.gz";
+  var FALLBACK_TAG = "v0.4.0";
+  var FALLBACK_WIN_AMD64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_windows_amd64.zip";
+  var FALLBACK_WIN_ARM64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_windows_arm64.zip";
+  var FALLBACK_LINUX_AMD64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_linux_amd64.tar.gz";
+  var FALLBACK_LINUX_ARM64 = DOWNLOAD_PREFIX + "v0.4.0/gemini-pc-mcp_0.4.0_linux_arm64.tar.gz";
 
   const clone = "git clone https://github.com/" + REPO + ".git\ncd gemini-pc-mcp\n";
   function stdioConfig(command) {
