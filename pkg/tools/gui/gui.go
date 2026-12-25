@@ -17,7 +17,14 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
+	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
 	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
+)
+
+const (
+	maxTempScreenshots = 20
+	tempScreenshotTTL  = 30 * time.Minute
+	maxOCROutputBytes  = 1 * 1024 * 1024
 )
 
 type captureState struct {
@@ -33,6 +40,12 @@ func (c *captureState) set(r *platform.ScreenCaptureResult) {
 	c.last = &cp
 }
 
+func (c *captureState) hasLast() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.last != nil
+}
+
 func (c *captureState) mapScreenshotCoord(x, y int) (int, int, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -42,6 +55,45 @@ func (c *captureState) mapScreenshotCoord(x, y int) (int, int, error) {
 	px := c.last.OriginX + int(math.Round(float64(x)*c.last.ScaleX))
 	py := c.last.OriginY + int(math.Round(float64(y)*c.last.ScaleY))
 	return px, py, nil
+}
+
+type tempScreenshotEntry struct {
+	path  string
+	timer *time.Timer
+}
+
+var tempScreenshotTracker = struct {
+	mu      sync.Mutex
+	entries []tempScreenshotEntry
+}{}
+
+func trackTempScreenshot(path string) {
+	var timer *time.Timer
+	timer = time.AfterFunc(tempScreenshotTTL, func() {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("remove expired screenshot temporary file %q: %v", path, err)
+		}
+		tempScreenshotTracker.mu.Lock()
+		for i, e := range tempScreenshotTracker.entries {
+			if e.path == path {
+				tempScreenshotTracker.entries = append(tempScreenshotTracker.entries[:i], tempScreenshotTracker.entries[i+1:]...)
+				break
+			}
+		}
+		tempScreenshotTracker.mu.Unlock()
+	})
+
+	tempScreenshotTracker.mu.Lock()
+	tempScreenshotTracker.entries = append(tempScreenshotTracker.entries, tempScreenshotEntry{path: path, timer: timer})
+	for len(tempScreenshotTracker.entries) > maxTempScreenshots {
+		oldest := tempScreenshotTracker.entries[0]
+		tempScreenshotTracker.entries = tempScreenshotTracker.entries[1:]
+		oldest.timer.Stop()
+		if err := os.Remove(oldest.path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("evict oldest screenshot temporary file %q: %v", oldest.path, err)
+		}
+	}
+	tempScreenshotTracker.mu.Unlock()
 }
 
 // Register adds all screen vision, mouse, keyboard, batch automation, and UI automation tools.
@@ -68,7 +120,6 @@ func registerScreenInfo(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Get Screen & Monitor Info",
 		Description: "List connected monitors with their desktop-coordinate bounds, scale factor where available, and primary flag.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:         "Get Screen & Monitor Info",
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
@@ -100,11 +151,13 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 		Title:       "Capture Screen Screenshot",
 		Description: "Capture a JPEG screenshot of a monitor, the full virtual desktop, a specific window, or a crop region. Returns the image and coordinate-mapping metadata. Set ocr=true to run local Tesseract OCR, or save_temp=true to also save a temporary JPEG and return its path. Both options are off by default.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:         "Capture Screen Screenshot",
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in screenCaptureInput) (*mcp.CallToolResult, error) {
+		if in.SaveTemp && tools.IsReadOnlyBatch(ctx) {
+			return nil, errors.New("save_temp=true is not allowed inside batch_read; call screen_capture directly or via batch")
+		}
 		displayIdx := 0
 		if in.DisplayIndex != nil {
 			displayIdx = *in.DisplayIndex
@@ -133,6 +186,9 @@ func registerScreenCapture(srv *mcp.Server, deps tools.Dependencies, state *capt
 		var ocrErr error
 		if in.OCR {
 			ocrText, ocrErr = recognizeScreenText(ctx, res.JPEG)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 		}
 		state.set(res)
 
@@ -192,12 +248,28 @@ func saveScreenCaptureTempFile(deps tools.Dependencies, jpeg []byte) (string, er
 		removeErr := os.Remove(path)
 		return "", errors.Join(fmt.Errorf("close screenshot temporary file: %w", err), removeErr)
 	}
-	time.AfterFunc(30*time.Minute, func() {
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Printf("remove expired screenshot temporary file %q: %v", path, err)
-		}
-	})
+	trackTempScreenshot(path)
 	return path, nil
+}
+
+type limitedBytesBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (l *limitedBytesBuffer) Write(p []byte) (int, error) {
+	orig := len(p)
+	if l.limit > 0 {
+		rem := l.limit - l.buf.Len()
+		if rem <= 0 {
+			return orig, nil
+		}
+		if len(p) > rem {
+			p = p[:rem]
+		}
+	}
+	_, _ = l.buf.Write(p)
+	return orig, nil
 }
 
 func recognizeScreenText(ctx context.Context, jpeg []byte) (string, error) {
@@ -208,22 +280,35 @@ func recognizeScreenText(ctx context.Context, jpeg []byte) (string, error) {
 	ocrCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ocrCtx, bin, "stdin", "stdout", "-l", "eng", "--psm", "11")
+	hideWindow(cmd)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Stdin = bytes.NewReader(jpeg)
-	output, err := cmd.Output()
-	if err != nil {
+	stdout := &limitedBytesBuffer{limit: maxOCROutputBytes}
+	stderr := &limitedBytesBuffer{limit: 64 * 1024}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
 		if ctxErr := ocrCtx.Err(); ctxErr != nil {
 			return "", fmt.Errorf("Tesseract OCR interrupted: %w", ctxErr)
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			detail := strings.TrimSpace(string(exitErr.Stderr))
-			if detail != "" {
-				return "", fmt.Errorf("Tesseract OCR failed: %s", detail)
-			}
+		detail := strings.TrimSpace(stderr.buf.String())
+		if detail != "" {
+			return "", fmt.Errorf("Tesseract OCR failed: %s", detail)
 		}
 		return "", fmt.Errorf("run Tesseract OCR: %w", err)
 	}
-	return strings.TrimSpace(string(output)), nil
+	return strings.TrimSpace(stdout.buf.String()), nil
+}
+
+func parseCoordSpace(raw string) (useScreenshot bool, err error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "desktop", "physical":
+		return false, nil
+	case "screenshot":
+		return true, nil
+	default:
+		return false, fmt.Errorf("unsupported coord_space %q (use desktop, physical, or screenshot)", raw)
+	}
 }
 
 type mouseActionInput struct {
@@ -250,16 +335,18 @@ func registerMouseAction(srv *mcp.Server, deps tools.Dependencies, state *captur
 		Title:       "Perform Mouse Action",
 		Description: "Move the mouse, click, double-click, right-click, drag, or scroll on the host desktop. Use coord_space=physical for ui_inspect coordinates or coord_space=screenshot for coordinates read from the last screen_capture.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Perform Mouse Action",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
 		},
 	}, func(ctx context.Context, in mouseActionInput) (mouseActionOutput, error) {
+		useScreenshot, err := parseCoordSpace(in.CoordSpace)
+		if err != nil {
+			return mouseActionOutput{}, err
+		}
 		px, py := in.X, in.Y
 		endX, endY := in.EndX, in.EndY
-		if strings.EqualFold(strings.TrimSpace(in.CoordSpace), "screenshot") {
-			var err error
+		if useScreenshot {
 			px, py, err = state.mapScreenshotCoord(in.X, in.Y)
 			if err != nil {
 				return mouseActionOutput{}, err
@@ -272,7 +359,7 @@ func registerMouseAction(srv *mcp.Server, deps tools.Dependencies, state *captur
 			}
 		}
 
-		err := deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
+		err = deps.Platform.MouseAction(ctx, platform.MouseActionRequest{
 			Action: in.Action,
 			X:      px,
 			Y:      py,
@@ -311,7 +398,6 @@ func registerKeyboardAction(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Perform Keyboard Action",
 		Description: "Type Unicode text (supports English, Arabic, symbols, emoji) or send key presses and keyboard shortcuts (e.g. Ctrl+C, Alt+Tab, Win+R).",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Perform Keyboard Action",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
@@ -358,13 +444,68 @@ type guiBatchInput struct {
 	SaveTemp     bool        `json:"save_temp,omitempty" jsonschema:"Save the capture_after JPEG to a temporary file and return its path (disabled by default)"`
 }
 
+func validateGUIBatchSteps(actions []batchStep, state *captureState) error {
+	for idx, step := range actions {
+		kind := strings.ToLower(strings.TrimSpace(step.Type))
+		switch kind {
+		case "sleep", "wait":
+		case "move", "click", "double_click", "right_click", "middle_click", "drag", "scroll":
+			useScreenshot, err := parseCoordSpace(step.CoordSpace)
+			if err != nil {
+				return fmt.Errorf("step %d: %w", idx+1, err)
+			}
+			if useScreenshot && !state.hasLast() {
+				return fmt.Errorf("step %d: no previous screen_capture available for coord_space=screenshot; call screen_capture first or use coord_space=physical", idx+1)
+			}
+		case "ui_click", "ui_wait":
+			if strings.TrimSpace(step.Name) == "" {
+				return fmt.Errorf("step %d (%s): element name is required", idx+1, kind)
+			}
+		case "type_text", "key_press", "key_combo", "key_down", "key_up":
+		default:
+			return fmt.Errorf("step %d: unsupported action type %q", idx+1, step.Type)
+		}
+	}
+	return nil
+}
+
+func waitForUIElement(ctx context.Context, plat platform.Platform, step batchStep, timeoutMs int) error {
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := findUIElement(waitCtx, plat, step.WindowHandle, step.Name, step.ControlType); err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if waitCtx.Err() != nil {
+			return fmt.Errorf("timed out after %dms waiting for element", timeoutMs)
+		}
+		timer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case <-timer.C:
+		case <-waitCtx.Done():
+			timer.Stop()
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("timed out after %dms waiting for element", timeoutMs)
+		}
+	}
+}
+
 func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureState) {
 	tools.RegisterRaw(srv, deps, &mcp.Tool{
 		Name:        "gui_batch",
 		Title:       "Execute Multi-Step GUI Batch",
 		Description: "Execute a sequence of mouse clicks, ui_click (live semantic lookup by element name), typing, key combos, and short sleeps in one fast tool call. With capture_after=true, returns the batch summary, screenshot, and coordinate metadata. Set ocr=true or save_temp=true to enable those optional behaviors. Only batch fixed-coordinate clicks when layout won't shift; use ui_click or capture_after=true whenever an action opens a new dialog, menu, or page.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Execute Multi-Step GUI Batch",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
@@ -376,6 +517,12 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 		if len(in.Actions) > 50 {
 			return nil, errors.New("actions list exceeds maximum of 50 steps")
 		}
+		// Pre-validate every step before mutating desktop state so a malformed trailing step
+		// never leaves earlier clicks or keystrokes partially applied.
+		if err := validateGUIBatchSteps(in.Actions, state); err != nil {
+			return nil, err
+		}
+
 		stepDelay := in.StepDelayMs
 		if stepDelay <= 0 {
 			stepDelay = 80
@@ -384,11 +531,14 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 			stepDelay = 2000
 		}
 
+		clientLabel := tools.ClientLabelFromContext(ctx)
+
 		for idx, step := range in.Actions {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			default:
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if deps.Policy != nil && deps.Policy.Paused() {
+				return nil, policy.ErrPaused
 			}
 
 			kind := strings.ToLower(strings.TrimSpace(step.Type))
@@ -401,18 +551,21 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				if ms > 10000 {
 					ms = 10000
 				}
+				timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
 				select {
-				case <-time.After(time.Duration(ms) * time.Millisecond):
+				case <-timer.C:
 				case <-ctx.Done():
+					timer.Stop()
 					return nil, ctx.Err()
 				}
 			case "move", "click", "double_click", "right_click", "middle_click", "drag", "scroll":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (%s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), kind))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (%s)", clientLabel, idx+1, len(in.Actions), kind))
 				}
+				useScreenshot, _ := parseCoordSpace(step.CoordSpace)
 				px, py := step.X, step.Y
 				endX, endY := step.EndX, step.EndY
-				if strings.EqualFold(strings.TrimSpace(step.CoordSpace), "screenshot") {
+				if useScreenshot {
 					var err error
 					px, py, err = state.mapScreenshotCoord(step.X, step.Y)
 					if err != nil {
@@ -437,7 +590,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "ui_click":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (click %s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), step.Name))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (click %s)", clientLabel, idx+1, len(in.Actions), step.Name))
 				}
 				el, err := findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType)
 				if err != nil {
@@ -452,7 +605,7 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 			case "ui_wait":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (waiting %s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), step.Name))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (waiting %s)", clientLabel, idx+1, len(in.Actions), step.Name))
 				}
 				timeoutMs := step.Ms
 				if timeoutMs <= 0 {
@@ -461,25 +614,15 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				if timeoutMs > 15000 {
 					timeoutMs = 15000
 				}
-				deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
-				var found bool
-				for time.Now().Before(deadline) {
-					if _, err := findUIElement(ctx, deps.Platform, step.WindowHandle, step.Name, step.ControlType); err == nil {
-						found = true
-						break
-					}
-					select {
-					case <-time.After(150 * time.Millisecond):
-					case <-ctx.Done():
+				if err := waitForUIElement(ctx, deps.Platform, step, timeoutMs); err != nil {
+					if ctx.Err() != nil {
 						return nil, ctx.Err()
 					}
-				}
-				if !found {
-					return nil, fmt.Errorf("step %d (ui_wait %q): timed out after %dms waiting for element", idx+1, step.Name, timeoutMs)
+					return nil, fmt.Errorf("step %d (ui_wait %q): %w", idx+1, step.Name, err)
 				}
 			case "type_text", "key_press", "key_combo", "key_down", "key_up":
 				if deps.OnActivity != nil {
-					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (%s)", tools.ClientLabelFromContext(ctx), idx+1, len(in.Actions), kind))
+					deps.OnActivity("gui_batch", fmt.Sprintf("%s · Step %d/%d (%s)", clientLabel, idx+1, len(in.Actions), kind))
 				}
 				if err := deps.Platform.KeyboardAction(ctx, platform.KeyboardActionRequest{
 					Action: kind,
@@ -494,9 +637,11 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 			}
 
 			if idx < len(in.Actions)-1 && kind != "sleep" && kind != "wait" {
+				timer := time.NewTimer(time.Duration(stepDelay) * time.Millisecond)
 				select {
-				case <-time.After(time.Duration(stepDelay) * time.Millisecond):
+				case <-timer.C:
 				case <-ctx.Done():
+					timer.Stop()
 					return nil, ctx.Err()
 				}
 			}
@@ -509,9 +654,11 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 		var content []mcp.Content
 
 		if in.CaptureAfter {
+			timer := time.NewTimer(70 * time.Millisecond)
 			select {
-			case <-time.After(70 * time.Millisecond):
+			case <-timer.C:
 			case <-ctx.Done():
+				timer.Stop()
 				return nil, ctx.Err()
 			}
 			displayIdx := -2 // Active foreground window's monitor by default.
@@ -533,6 +680,9 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				summary["capture"] = res
 				if in.SaveTemp {
 					imagePath, saveErr := saveScreenCaptureTempFile(deps, res.JPEG)
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
 					if saveErr != nil {
 						summary["save_temp_error"] = saveErr.Error()
 					} else {
@@ -541,6 +691,9 @@ func registerGUIBatch(srv *mcp.Server, deps tools.Dependencies, state *captureSt
 				}
 				if in.OCR {
 					ocrText, ocrErr := recognizeScreenText(ctx, res.JPEG)
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
 					if ocrErr != nil {
 						summary["ocr_error"] = ocrErr.Error()
 					} else {
@@ -579,7 +732,6 @@ func registerUIInspect(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Inspect UI Accessibility Tree",
 		Description: "Inspect the active or target window's accessibility tree using Windows UI Automation or Linux/X11 AT-SPI, when available. Returns controls with names, roles, enabled state, and screen coordinates; use query to filter labels.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:         "Inspect UI Accessibility Tree",
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
@@ -624,7 +776,6 @@ func registerUIClick(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Click UI Element by Name",
 		Description: "Find a UI element by name in Windows UI Automation or Linux/X11 AT-SPI, move the mouse to its center, and click it. Use screen_capture and mouse_action where accessibility support is unavailable.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Click UI Element by Name",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),

@@ -3,12 +3,16 @@ package system
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/Waddah0-0/gemini-pc-mcp/internal/platform"
+	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
 	"github.com/Waddah0-0/gemini-pc-mcp/pkg/tools"
 )
+
+const defaultMaxClipboardBytes = 32768
 
 // Register adds system information, clipboard, notification, media, power tools, and read-only MCP resources.
 func Register(srv *mcp.Server, deps tools.Dependencies) {
@@ -19,6 +23,19 @@ func Register(srv *mcp.Server, deps tools.Dependencies) {
 	registerMediaControl(srv, deps)
 	registerSystemPower(srv, deps)
 	registerResources(srv, deps)
+}
+
+func capClipboardText(deps tools.Dependencies, text string) string {
+	maxBytes := defaultMaxClipboardBytes
+	if deps.Policy != nil {
+		if cfgMax := deps.Policy.Config().MaxOutputBytes; cfgMax > 0 {
+			maxBytes = cfgMax
+		}
+	}
+	if len(text) <= maxBytes {
+		return text
+	}
+	return policy.TruncateUTF8(text, maxBytes) + fmt.Sprintf("\n... [truncated %d bytes]", len(text)-maxBytes)
 }
 
 type emptyInput struct{}
@@ -34,7 +51,6 @@ func registerSystemInfo(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Get System Info",
 		Description: "Return host machine details including OS, CPU, memory, fixed disks, uptime, local IP addresses, and active policy profile.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:         "Get System Info",
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
@@ -60,7 +76,6 @@ func registerClipboardGet(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Read Clipboard",
 		Description: "Read the current text contents of the host computer's clipboard.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:         "Read Clipboard",
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
@@ -69,7 +84,7 @@ func registerClipboardGet(srv *mcp.Server, deps tools.Dependencies) {
 		if err != nil {
 			return clipboardGetOutput{}, err
 		}
-		return clipboardGetOutput{Text: text}, nil
+		return clipboardGetOutput{Text: capClipboardText(deps, text)}, nil
 	})
 }
 
@@ -88,7 +103,6 @@ func registerClipboardSet(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Write Clipboard",
 		Description: "Write text into the host computer's clipboard.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Write Clipboard",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(false),
 			IdempotentHint:  true,
@@ -117,7 +131,6 @@ func registerNotify(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Send Desktop Notification",
 		Description: "Display a native desktop notification on the host computer where supported.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Send Desktop Notification",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(false),
 			OpenWorldHint:   tools.BoolPtr(false),
@@ -146,7 +159,6 @@ func registerMediaControl(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Control Volume & Media",
 		Description: "Control host audio volume (mute, volume_up, volume_down) and media playback (play_pause, next, prev, stop).",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Control Volume & Media",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(false),
 			OpenWorldHint:   tools.BoolPtr(false),
@@ -175,7 +187,6 @@ func registerSystemPower(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Control PC Power & Brightness",
 		Description: "Lock the desktop session, put the computer to sleep, or set display brightness where supported (0-100%).",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Control PC Power & Brightness",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
@@ -189,16 +200,13 @@ func registerSystemPower(srv *mcp.Server, deps tools.Dependencies) {
 }
 
 func registerResources(srv *mcp.Server, deps tools.Dependencies) {
-	srv.AddResource(&mcp.Resource{
+	tools.RegisterResource(srv, deps, &mcp.Resource{
 		URI:         "host://system/summary",
 		Name:        "system-summary",
 		Title:       "Host System Summary",
 		Description: "Live JSON snapshot of host OS, memory, disks, and network.",
 		MIMEType:    "application/json",
-	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		if err := deps.Policy.CheckTool("resource:system_summary", true); err != nil {
-			return nil, err
-		}
+	}, "resource:system_summary", "system_info", func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		info, err := deps.Platform.SystemInfo(ctx)
 		if err != nil {
 			return nil, err
@@ -214,23 +222,20 @@ func registerResources(srv *mcp.Server, deps tools.Dependencies) {
 		}, nil
 	})
 
-	srv.AddResource(&mcp.Resource{
+	tools.RegisterResource(srv, deps, &mcp.Resource{
 		URI:         "host://clipboard/text",
 		Name:        "clipboard-text",
 		Title:       "Host Clipboard Text",
 		Description: "Current text stored in the host computer's clipboard.",
 		MIMEType:    "text/plain",
-	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		if err := deps.Policy.CheckTool("resource:clipboard", true); err != nil {
-			return nil, err
-		}
+	}, "resource:clipboard", "clipboard_get", func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		text, err := deps.Platform.ClipboardGet(ctx)
 		if err != nil {
 			return nil, err
 		}
 		return &mcp.ReadResourceResult{
 			Contents: []*mcp.ResourceContents{
-				{URI: req.Params.URI, MIMEType: "text/plain", Text: text},
+				{URI: req.Params.URI, MIMEType: "text/plain", Text: capClipboardText(deps, text)},
 			},
 		}, nil
 	})

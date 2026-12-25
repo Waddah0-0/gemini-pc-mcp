@@ -8,9 +8,14 @@ import (
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/Waddah0-0/gemini-pc-mcp/internal/policy"
 )
 
-const maxBatchCalls = 20
+const (
+	maxBatchCalls      = 20
+	maxBatchImageBytes = 32 * 1024 * 1024
+)
 
 type batchCallInput struct {
 	Tool string         `json:"tool" jsonschema:"Tool name to call"`
@@ -90,14 +95,17 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 		}
 	}
 
+	if readOnlyOnly {
+		ctx = WithReadOnlyBatch(ctx)
+	}
+
 	out := batchOutput{Results: make([]batchCallResult, 0, len(in.Calls))}
 	var images []mcp.Content
+	var totalImageBytes int
 
 	for _, call := range in.Calls {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		name := strings.TrimSpace(call.Tool)
@@ -107,6 +115,15 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 			err = fmt.Errorf("unknown or unavailable tool %q", name)
 		}
 
+		// Immediately abort the batch on user cancellation or global kill-switch pause
+		// instead of continuing subsequent subcalls or hiding the cancellation.
+		if errors.Is(err, ErrUserCancelled) || errors.Is(err, policy.ErrPaused) {
+			return nil, err
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+
 		item := batchCallResult{Tool: name}
 		if err != nil {
 			item.Error = err.Error()
@@ -114,6 +131,7 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 			item.OK = true
 			var texts []string
 			var subImages []mcp.Content
+			var subImageBytes int
 			if res != nil {
 				for _, c := range res.Content {
 					switch tc := c.(type) {
@@ -121,6 +139,7 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 						texts = append(texts, tc.Text)
 					case *mcp.ImageContent:
 						cp := *tc
+						subImageBytes += len(cp.Data)
 						subImages = append(subImages, &cp)
 					}
 				}
@@ -128,7 +147,14 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 			if res != nil && res.IsError {
 				item.OK = false
 				item.Error = strings.Join(texts, "\n")
+				if item.Error == "" {
+					item.Error = "tool returned error"
+				}
+			} else if totalImageBytes+subImageBytes > maxBatchImageBytes {
+				item.OK = false
+				item.Error = fmt.Sprintf("batch image payload exceeds %d MB limit", maxBatchImageBytes/(1024*1024))
 			} else {
+				totalImageBytes += subImageBytes
 				images = append(images, subImages...)
 				switch {
 				case len(texts) == 1 && json.Valid([]byte(texts[0])):
@@ -147,11 +173,16 @@ func runBatch(ctx context.Context, reg *Registry, in batchInput, readOnlyOnly bo
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	b, err := json.Marshal(out)
 	if err != nil {
 		return nil, err
 	}
-	content := []mcp.Content{&mcp.TextContent{Text: string(b)}}
+	content := make([]mcp.Content, 0, 1+len(images))
+	content = append(content, &mcp.TextContent{Text: string(b)})
 	content = append(content, images...)
 	return &mcp.CallToolResult{
 		Content:           content,

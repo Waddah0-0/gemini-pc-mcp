@@ -4,6 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -35,7 +41,6 @@ func registerWindowList(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "List Open Windows",
 		Description: "List all visible top-level desktop windows with their handle, title, process name, PID, bounds, and active/minimized/maximized state.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:         "List Open Windows",
 			ReadOnlyHint:  true,
 			OpenWorldHint: tools.BoolPtr(false),
 		},
@@ -69,7 +74,6 @@ func registerWindowManage(srv *mcp.Server, deps tools.Dependencies) {
 		Title:       "Manage Window",
 		Description: "Focus, minimize, maximize, restore, move/resize, or close an open window by handle or title substring.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Manage Window",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(false),
@@ -102,48 +106,128 @@ type appLaunchOutput struct {
 	Status string `json:"status"`
 }
 
+var (
+	uriSchemeRx = regexp.MustCompile(`^([a-zA-Z][a-zA-Z0-9+.\-]{1,}):`)
+	winEnvVarRx = regexp.MustCompile(`%[^%\s]+%`)
+)
+
 func registerAppLaunch(srv *mcp.Server, deps tools.Dependencies) {
 	tools.Register(srv, deps, &mcp.Tool{
 		Name:        "app_launch",
 		Title:       "Launch Application or URL",
 		Description: "Launch an installed desktop application, executable, document, folder, or web URL on the host computer.",
 		Annotations: &mcp.ToolAnnotations{
-			Title:           "Launch Application or URL",
 			ReadOnlyHint:    false,
 			DestructiveHint: tools.BoolPtr(true),
 			OpenWorldHint:   tools.BoolPtr(true),
 		},
 	}, func(ctx context.Context, in appLaunchInput) (appLaunchOutput, error) {
-		target := strings.TrimSpace(in.Target)
+		target := sanitizeLaunchTarget(in.Target)
 		if target == "" {
 			return appLaunchOutput{}, errors.New("target is required")
 		}
+		workingDir := strings.TrimSpace(in.WorkingDir)
+
 		cmdLine := strings.TrimSpace(target + " " + in.Args)
 		if err := deps.Policy.CheckCommand(cmdLine); err != nil {
 			return appLaunchOutput{}, err
 		}
-		if strings.TrimSpace(in.WorkingDir) != "" {
-			if err := deps.Policy.CheckPath(in.WorkingDir, false); err != nil {
+		if workingDir != "" {
+			if err := deps.Policy.CheckPath(workingDir, false); err != nil {
 				return appLaunchOutput{}, err
 			}
 		}
-		if looksLikeLocalPath(target) {
-			if err := deps.Policy.CheckPath(target, false); err != nil {
-				return appLaunchOutput{}, err
+
+		if scheme, hasScheme := extractURIScheme(target); hasScheme {
+			switch strings.ToLower(scheme) {
+			case "http", "https", "mailto":
+				// Permitted URL schemes.
+			case "file":
+				localPath, err := fileURIToLocalPath(target)
+				if err != nil {
+					return appLaunchOutput{}, err
+				}
+				if err := deps.Policy.CheckPath(localPath, false); err != nil {
+					return appLaunchOutput{}, err
+				}
+				target = localPath
+			default:
+				return appLaunchOutput{}, fmt.Errorf("URI scheme %q is not allowed in app_launch", scheme)
+			}
+		} else {
+			if winEnvVarRx.MatchString(target) {
+				return appLaunchOutput{}, fmt.Errorf("environment variable expansion in target %q is not allowed", target)
+			}
+			if looksLikeLocalPath(target) {
+				checkTarget := resolveLaunchPath(target, workingDir)
+				if err := deps.Policy.CheckPath(checkTarget, false); err != nil {
+					return appLaunchOutput{}, err
+				}
+			} else {
+				// Guard against bare filenames resolved relative to working_dir or CWD
+				// (e.g. target="secret.txt" when working_dir contains a denied file).
+				candidate := resolveLaunchPath(target, workingDir)
+				if _, statErr := os.Stat(candidate); statErr == nil {
+					if err := deps.Policy.CheckPath(candidate, false); err != nil {
+						return appLaunchOutput{}, err
+					}
+				}
 			}
 		}
-		if err := deps.Platform.LaunchApp(ctx, target, in.Args, in.WorkingDir); err != nil {
+
+		if err := deps.Platform.LaunchApp(ctx, target, in.Args, workingDir); err != nil {
 			return appLaunchOutput{}, err
 		}
 		return appLaunchOutput{Target: target, Status: "launched"}, nil
 	})
 }
 
-func looksLikeLocalPath(target string) bool {
-	lower := strings.ToLower(target)
-	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") || strings.HasPrefix(lower, "mailto:") {
-		return false
+func sanitizeLaunchTarget(raw string) string {
+	s := strings.TrimSpace(raw)
+	for len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		s = strings.TrimSpace(s[1 : len(s)-1])
 	}
+	return s
+}
+
+func extractURIScheme(target string) (string, bool) {
+	m := uriSchemeRx.FindStringSubmatch(target)
+	if len(m) < 2 {
+		return "", false
+	}
+	return m[1], true
+}
+
+func fileURIToLocalPath(raw string) (string, error) {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid file URI %q: %w", raw, err)
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" {
+		if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+			return `\\` + u.Host + filepath.FromSlash(p), nil
+		}
+		// Strip leading slash from /C:/path form.
+		if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) && p[2] == ':' {
+			p = p[1:]
+		}
+		return filepath.FromSlash(p), nil
+	}
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", fmt.Errorf("remote file URI host %q is not supported", u.Host)
+	}
+	return p, nil
+}
+
+func resolveLaunchPath(target, workingDir string) string {
+	if filepath.IsAbs(target) || workingDir == "" {
+		return target
+	}
+	return filepath.Join(workingDir, target)
+}
+
+func looksLikeLocalPath(target string) bool {
 	if strings.ContainsAny(target, `/\`) || strings.HasPrefix(target, ".") {
 		return true
 	}
@@ -152,16 +236,13 @@ func looksLikeLocalPath(target string) bool {
 }
 
 func registerResources(srv *mcp.Server, deps tools.Dependencies) {
-	srv.AddResource(&mcp.Resource{
+	tools.RegisterResource(srv, deps, &mcp.Resource{
 		URI:         "host://windows/open",
 		Name:        "open-windows",
 		Title:       "Open Desktop Windows",
 		Description: "Live JSON list of visible top-level windows on the host desktop.",
 		MIMEType:    "application/json",
-	}, func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
-		if err := deps.Policy.CheckTool("resource:open_windows", true); err != nil {
-			return nil, err
-		}
+	}, "resource:open_windows", "window_list", func(ctx context.Context, req *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		wins, err := deps.Platform.ListWindows(ctx, "")
 		if err != nil {
 			return nil, err

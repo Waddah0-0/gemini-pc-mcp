@@ -347,3 +347,177 @@ func callGUIBatch(t *testing.T, capture captureTestPlatform, args map[string]any
 	}
 	return result
 }
+
+type fullGUITestPlatform struct {
+	captureTestPlatform
+	displays   []platform.DisplayInfo
+	mouseCalls []platform.MouseActionRequest
+	keyCalls   []platform.KeyboardActionRequest
+	uiElems    []platform.UIElement
+	inspectErr error
+	onMouse    func(platform.MouseActionRequest)
+}
+
+func (p *fullGUITestPlatform) ListDisplays(context.Context) ([]platform.DisplayInfo, error) {
+	return p.displays, nil
+}
+
+func (p *fullGUITestPlatform) MouseAction(_ context.Context, req platform.MouseActionRequest) error {
+	p.mouseCalls = append(p.mouseCalls, req)
+	if p.onMouse != nil {
+		p.onMouse(req)
+	}
+	return nil
+}
+
+func (p *fullGUITestPlatform) KeyboardAction(_ context.Context, req platform.KeyboardActionRequest) error {
+	p.keyCalls = append(p.keyCalls, req)
+	return nil
+}
+
+func (p *fullGUITestPlatform) InspectUI(_ context.Context, _ platform.UIInspectOptions) ([]platform.UIElement, string, error) {
+	return p.uiElems, "TestWindow", p.inspectErr
+}
+
+func TestGUIToolsCoordSpaceValidationPreValidationPauseAndBatchReadSaveTemp(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	cfg := config.DefaultConfig().Policy
+	cfg.AuditLogPath = ""
+	cfg.RateLimitPerMin = 0
+	pol, err := policy.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pol.Close()
+
+	plat := &fullGUITestPlatform{
+		captureTestPlatform: captureTestPlatform{
+			result: &platform.ScreenCaptureResult{
+				JPEG: testJPEG(t), MIMEType: "image/jpeg",
+				OriginX: 100, OriginY: 50, ScaleX: 2, ScaleY: 2,
+			},
+		},
+		displays: []platform.DisplayInfo{{Index: 0, Width: 1920, Height: 1080, Primary: true}},
+		uiElems: []platform.UIElement{
+			{Name: "Save Draft", ControlType: "Button", CenterX: 10, CenterY: 20, Enabled: true},
+			{Name: "Save", ControlType: "Button", CenterX: 30, CenterY: 40, Enabled: true},
+		},
+	}
+
+	reg := tools.NewRegistry()
+	srv := mcp.NewServer(&mcp.Implementation{Name: "gui-full-test", Version: "1.0.0"}, nil)
+	deps := tools.Dependencies{Policy: pol, Platform: plat, Registry: reg, Transport: "stdio"}
+	Register(srv, deps)
+	tools.RegisterBatch(srv, deps)
+
+	ct, st := mcp.NewInMemoryTransports()
+	if _, err := srv.Connect(ctx, st, nil); err != nil {
+		t.Fatal(err)
+	}
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// 1. screen_capture with save_temp=true inside batch_read must be rejected.
+	res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "batch_read",
+		Arguments: map[string]any{
+			"calls": []any{map[string]any{"tool": "screen_capture", "args": map[string]any{"save_temp": true}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Content[0].(*mcp.TextContent).Text, "save_temp=true is not allowed inside batch_read") {
+		t.Fatalf("expected batch_read save_temp rejection, got %s", res.Content[0].(*mcp.TextContent).Text)
+	}
+
+	// 2. screen_info works.
+	if res, err := sess.CallTool(ctx, &mcp.CallToolParams{Name: "screen_info", Arguments: map[string]any{}}); err != nil || res.IsError {
+		t.Fatalf("screen_info failed: err=%v res=%+v", err, res)
+	}
+
+	// 3. Invalid coord_space in mouse_action must error instead of clicking wrong coordinates.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "mouse_action",
+		Arguments: map[string]any{"action": "click", "x": 10, "y": 20, "coord_space": "screen_shot"},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected invalid coord_space error, err=%v res=%+v", err, res)
+	}
+	if len(plat.mouseCalls) != 0 {
+		t.Fatal("invalid coord_space should not invoke MouseAction")
+	}
+
+	// 4. gui_batch pre-validates all steps before mutating desktop!
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gui_batch",
+		Arguments: map[string]any{
+			"actions": []any{
+				map[string]any{"type": "click", "x": 5, "y": 5},
+				map[string]any{"type": "bogus_step"},
+			},
+		},
+	})
+	if err != nil || !res.IsError {
+		t.Fatalf("expected gui_batch pre-validation failure, err=%v res=%+v", err, res)
+	}
+	if len(plat.mouseCalls) != 0 {
+		t.Fatalf("step 1 should not have executed when step 2 is invalid; calls=%+v", plat.mouseCalls)
+	}
+
+	// 5. Mid-batch Pause kill-switch aborts remaining gui_batch steps.
+	plat.onMouse = func(platform.MouseActionRequest) {
+		pol.SetPaused(true)
+	}
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name: "gui_batch",
+		Arguments: map[string]any{
+			"step_delay_ms": 1,
+			"actions": []any{
+				map[string]any{"type": "click", "x": 1, "y": 1},
+				map[string]any{"type": "click", "x": 2, "y": 2},
+			},
+		},
+	})
+	pol.SetPaused(false)
+	plat.onMouse = nil
+	if err != nil || !res.IsError {
+		t.Fatalf("expected mid-batch Pause to abort gui_batch, err=%v res=%+v", err, res)
+	}
+	if len(plat.mouseCalls) != 1 {
+		t.Fatalf("expected only 1 click before Pause aborted step 2, got %d", len(plat.mouseCalls))
+	}
+
+	// 6. ui_click scores exact match ("Save" at 30,40) over prefix match ("Save Draft" at 10,20).
+	plat.mouseCalls = nil
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "ui_click",
+		Arguments: map[string]any{"name": "Save", "control_type": "Button"},
+	})
+	if err != nil || res.IsError {
+		t.Fatalf("ui_click failed: err=%v res=%+v", err, res)
+	}
+	if len(plat.mouseCalls) != 1 || plat.mouseCalls[0].X != 30 || plat.mouseCalls[0].Y != 40 {
+		t.Fatalf("expected ui_click to pick exact match (30,40), got %+v", plat.mouseCalls)
+	}
+
+	// 7. keyboard_action works and redacts typed text in audit logs.
+	res, err = sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      "keyboard_action",
+		Arguments: map[string]any{"action": "type_text", "text": "hunter2-secret"},
+	})
+	if err != nil || res.IsError || len(plat.keyCalls) != 1 {
+		t.Fatalf("keyboard_action failed: err=%v res=%+v", err, res)
+	}
+	for _, ev := range pol.RecentAudit(20) {
+		if strings.Contains(ev.Args, "hunter2-secret") {
+			t.Fatalf("keyboard_action leaked typed text into audit log: %+v", ev)
+		}
+	}
+}
