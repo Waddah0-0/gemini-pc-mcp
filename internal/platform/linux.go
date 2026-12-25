@@ -278,9 +278,6 @@ func looksLikeLinuxURI(target string) bool {
 	if strings.Contains(target, "://") {
 		return true
 	}
-	if filepath.IsAbs(target) || strings.ContainsRune(target, filepath.Separator) {
-		return false
-	}
 	colon := strings.IndexByte(target, ':')
 	if colon <= 0 {
 		return false

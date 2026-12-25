@@ -608,21 +608,25 @@ func linuxPillInsideRoundRect(x, y, w, h, radius int) bool {
 	if x < 0 || y < 0 || x >= w || y >= h {
 		return false
 	}
-	if x < radius && y < radius {
-		dx, dy := radius-x, radius-y
-		return dx*dx+dy*dy <= radius*radius
+	r := radius - 1
+	if r <= 0 {
+		return true
 	}
-	if x >= w-radius && y < radius {
-		dx, dy := x-(w-radius-1), radius-y
-		return dx*dx+dy*dy <= radius*radius
+	if x < r && y < r {
+		dx, dy := r-x, r-y
+		return dx*dx+dy*dy <= r*r
 	}
-	if x < radius && y >= h-radius {
-		dx, dy := radius-x, y-(h-radius-1)
-		return dx*dx+dy*dy <= radius*radius
+	if x > w-1-r && y < r {
+		dx, dy := x-(w-1-r), r-y
+		return dx*dx+dy*dy <= r*r
 	}
-	if x >= w-radius && y >= h-radius {
-		dx, dy := x-(w-radius-1), y-(h-radius-1)
-		return dx*dx+dy*dy <= radius*radius
+	if x < r && y > h-1-r {
+		dx, dy := r-x, y-(h-1-r)
+		return dx*dx+dy*dy <= r*r
+	}
+	if x > w-1-r && y > h-1-r {
+		dx, dy := x-(w-1-r), y-(h-1-r)
+		return dx*dx+dy*dy <= r*r
 	}
 	return true
 }

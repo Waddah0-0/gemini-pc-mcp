@@ -45,13 +45,11 @@ jobs:
         run: |
           go vet ./...
           CGO_ENABLED=0 GOOS=darwin go vet ./...
-      - name: Test all packages on Linux with race detector
-        run: go test -race -v -count=1 ./...
-      - name: Test Linux X11 and AT-SPI integration under Xvfb
+      - name: Test all packages on Linux with race detector and Xvfb
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xvfb xclip dbus
-          xvfb-run -a -s "-screen 0 1280x720x24" dbus-run-session -- env GEMINI_PC_MCP_TEST_XVFB=1 go test -race -v -count=1 ./internal/platform ./internal/overlay
+          xvfb-run -a -s "-screen 0 1280x720x24" dbus-run-session -- env GEMINI_PC_MCP_TEST_XVFB=1 go test -race -v -count=1 ./...
       - name: Cross-compile check (all release targets)
         env:
           CGO_ENABLED: "0"
