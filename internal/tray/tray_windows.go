@@ -18,40 +18,38 @@ var (
 	shell32  = windows.NewLazySystemDLL("shell32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
-	procRegisterClassExW      = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW       = user32.NewProc("CreateWindowExW")
-	procDestroyWindow         = user32.NewProc("DestroyWindow")
-	procDefWindowProcW        = user32.NewProc("DefWindowProcW")
-	procGetMessageW           = user32.NewProc("GetMessageW")
-	procTranslateMessage      = user32.NewProc("TranslateMessage")
-	procDispatchMessageW      = user32.NewProc("DispatchMessageW")
-	procPostMessageW          = user32.NewProc("PostMessageW")
-	procPostQuitMessage       = user32.NewProc("PostQuitMessage")
-	procCreatePopupMenu       = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW           = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu        = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu           = user32.NewProc("DestroyMenu")
-	procGetCursorPos          = user32.NewProc("GetCursorPos")
-	procSetForegroundWindow   = user32.NewProc("SetForegroundWindow")
-	procCreateIconIndirect    = user32.NewProc("CreateIconIndirect")
-	procDestroyIcon           = user32.NewProc("DestroyIcon")
-	procGetDC                 = user32.NewProc("GetDC")
-	procReleaseDC             = user32.NewProc("ReleaseDC")
-	procSetTimer              = user32.NewProc("SetTimer")
-	procKillTimer             = user32.NewProc("KillTimer")
-	procCreateCompatibleDC    = gdi32.NewProc("CreateCompatibleDC")
-	procDeleteDC              = gdi32.NewProc("DeleteDC")
-	procCreateDIBSection      = gdi32.NewProc("CreateDIBSection")
-	procCreateBitmap          = gdi32.NewProc("CreateBitmap")
-	procDeleteObject          = gdi32.NewProc("DeleteObject")
-	procShellNotifyIconW      = shell32.NewProc("Shell_NotifyIconW")
-	procGetModuleHandleW      = kernel32.NewProc("GetModuleHandleW")
-	procRtlMoveMemory         = kernel32.NewProc("RtlMoveMemory")
+	procRegisterClassExW       = user32.NewProc("RegisterClassExW")
+	procRegisterWindowMessageW = user32.NewProc("RegisterWindowMessageW")
+	procCreateWindowExW        = user32.NewProc("CreateWindowExW")
+	procDestroyWindow          = user32.NewProc("DestroyWindow")
+	procDefWindowProcW         = user32.NewProc("DefWindowProcW")
+	procGetMessageW            = user32.NewProc("GetMessageW")
+	procTranslateMessage       = user32.NewProc("TranslateMessage")
+	procDispatchMessageW       = user32.NewProc("DispatchMessageW")
+	procPostMessageW           = user32.NewProc("PostMessageW")
+	procPostQuitMessage        = user32.NewProc("PostQuitMessage")
+	procCreatePopupMenu        = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW            = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu         = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu            = user32.NewProc("DestroyMenu")
+	procGetCursorPos           = user32.NewProc("GetCursorPos")
+	procSetForegroundWindow    = user32.NewProc("SetForegroundWindow")
+	procCreateIconIndirect     = user32.NewProc("CreateIconIndirect")
+	procDestroyIcon            = user32.NewProc("DestroyIcon")
+	procGetDC                  = user32.NewProc("GetDC")
+	procReleaseDC              = user32.NewProc("ReleaseDC")
+	procSetTimer               = user32.NewProc("SetTimer")
+	procKillTimer              = user32.NewProc("KillTimer")
+	procCreateDIBSection       = gdi32.NewProc("CreateDIBSection")
+	procCreateBitmap           = gdi32.NewProc("CreateBitmap")
+	procDeleteObject           = gdi32.NewProc("DeleteObject")
+	procShellNotifyIconW       = shell32.NewProc("Shell_NotifyIconW")
+	procGetModuleHandleW       = kernel32.NewProc("GetModuleHandleW")
 )
 
 const (
+	wmNull          = 0x0000
 	wmDestroy       = 0x0002
-	wmCommand       = 0x0111
 	wmTimer         = 0x0113
 	wmLButtonDblClk = 0x0203
 	wmRButtonUp     = 0x0205
@@ -139,7 +137,7 @@ type bitmapInfo struct {
 	Colors [1]uint32
 }
 
-// notifyIconDataW matches Win32 NOTIFYICONDATAW (Vista+ layout).
+// notifyIconDataW matches Win32 NOTIFYICONDATAW (Vista+ layout, 976 bytes on 64-bit).
 type notifyIconDataW struct {
 	Size             uint32
 	Hwnd             uintptr
@@ -161,17 +159,29 @@ type notifyIconDataW struct {
 var (
 	activeTrayMu sync.RWMutex
 	activeTray   *winTray
+
+	trayCBOnce    sync.Once
+	trayWndProcCB uintptr
 )
 
+func getTrayWndProcCB() uintptr {
+	trayCBOnce.Do(func() {
+		trayWndProcCB = syscall.NewCallback(trayWndProc)
+	})
+	return trayWndProcCB
+}
+
 type winTray struct {
-	cb         Callbacks
-	hwnd       uintptr
-	iconActive uintptr
-	iconPaused uintptr
-	lastPaused bool
-	readyCh    chan struct{}
-	doneCh     chan struct{}
-	once       sync.Once
+	cb                Callbacks
+	hwnd              uintptr
+	iconActive        uintptr
+	iconPaused        uintptr
+	taskbarCreatedMsg uint32
+	iconRemoved       bool
+	lastPaused        bool
+	readyCh           chan struct{}
+	doneCh            chan struct{}
+	once              sync.Once
 }
 
 // New starts the native Windows notification-area tray icon on a dedicated UI thread.
@@ -188,6 +198,7 @@ func New(cb Callbacks) Tray {
 	go t.runLoop()
 	<-t.readyCh
 	if t.hwnd == 0 {
+		<-t.doneCh
 		return noopTray{}
 	}
 	return t
@@ -209,22 +220,45 @@ func (t *winTray) Close() error {
 	return nil
 }
 
+func (t *winTray) deleteNotifyIcon() {
+	if t.iconRemoved || t.hwnd == 0 {
+		return
+	}
+	var nid notifyIconDataW
+	nid.Size = uint32(unsafe.Sizeof(nid))
+	nid.Hwnd = t.hwnd
+	nid.ID = 1
+	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	t.iconRemoved = true
+}
+
 func (t *winTray) runLoop() {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	defer close(t.doneCh)
+	defer func() {
+		activeTrayMu.Lock()
+		if activeTray == t {
+			activeTray = nil
+		}
+		activeTrayMu.Unlock()
+		close(t.doneCh)
+	}()
 
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, _ := windows.UTF16PtrFromString("GeminiPCMCPTrayWindow")
-	wndProc := syscall.NewCallback(trayWndProc)
 
 	wc := wndClassExW{
 		Size:      uint32(unsafe.Sizeof(wndClassExW{})),
-		WndProc:   wndProc,
+		WndProc:   getTrayWndProcCB(),
 		Instance:  hInst,
 		ClassName: className,
 	}
 	procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+
+	if tbPtr, err := windows.UTF16PtrFromString("TaskbarCreated"); err == nil {
+		msgID, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbPtr)))
+		t.taskbarCreatedMsg = uint32(msgID)
+	}
 
 	title, _ := windows.UTF16PtrFromString("gemini-pc-mcp tray")
 	t.hwnd, _, _ = procCreateWindowExW.Call(
@@ -264,17 +298,15 @@ func (t *winTray) runLoop() {
 		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 
-	// Clean up tray icon and GDI icon handles.
-	var nid notifyIconDataW
-	nid.Size = uint32(unsafe.Sizeof(nid))
-	nid.Hwnd = t.hwnd
-	nid.ID = 1
-	procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+	// Clean up tray icon (if not already removed before DestroyWindow) and GDI icon handles.
+	t.deleteNotifyIcon()
 	if t.iconActive != 0 {
 		procDestroyIcon.Call(t.iconActive)
+		t.iconActive = 0
 	}
 	if t.iconPaused != 0 {
 		procDestroyIcon.Call(t.iconPaused)
+		t.iconPaused = 0
 	}
 }
 
@@ -282,6 +314,17 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	activeTrayMu.RLock()
 	t := activeTray
 	activeTrayMu.RUnlock()
+
+	if t != nil && t.taskbarCreatedMsg != 0 && msg == t.taskbarCreatedMsg {
+		paused := t.lastPaused
+		if t.cb.IsPaused != nil {
+			paused = t.cb.IsPaused()
+			t.lastPaused = paused
+		}
+		t.iconRemoved = false
+		t.updateNotifyIcon(nimAdd, paused)
+		return 0
+	}
 
 	switch msg {
 	case wmTrayCallback:
@@ -317,11 +360,17 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 
 	case wmAppQuit:
 		procKillTimer.Call(hwnd, syncTimerID)
+		// Remove tray icon BEFORE destroying hwnd so Explorer does not leave a ghost icon.
+		if t != nil {
+			t.deleteNotifyIcon()
+		}
 		procDestroyWindow.Call(hwnd)
-		procPostQuitMessage.Call(0)
 		return 0
 
 	case wmDestroy:
+		if t != nil {
+			t.deleteNotifyIcon()
+		}
 		procPostQuitMessage.Call(0)
 		return 0
 	}
@@ -379,7 +428,7 @@ func (t *winTray) showContextMenu() {
 
 	var pt winPoint
 	procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	// Required by Win32 so clicking outside the popup menu dismisses it reliably.
+	// Required by Win32 (KB135788) so clicking outside the popup menu dismisses it reliably.
 	procSetForegroundWindow.Call(t.hwnd)
 
 	cmd, _, _ := procTrackPopupMenu.Call(
@@ -391,6 +440,7 @@ func (t *winTray) showContextMenu() {
 		t.hwnd,
 		0,
 	)
+	procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
 
 	switch cmd {
 	case cmdPauseToggle:
@@ -436,12 +486,6 @@ func createDotIcon(ringR, ringG, ringB, coreR, coreG, coreB uint8) uintptr {
 	}
 	defer procReleaseDC.Call(0, screenDC)
 
-	memDC, _, _ := procCreateCompatibleDC.Call(screenDC)
-	if memDC == 0 {
-		return 0
-	}
-	defer procDeleteDC.Call(memDC)
-
 	var bi bitmapInfo
 	bi.Header.Size = uint32(unsafe.Sizeof(bi.Header))
 	bi.Header.Width = sz
@@ -450,14 +494,17 @@ func createDotIcon(ringR, ringG, ringB, coreR, coreG, coreB uint8) uintptr {
 	bi.Header.BitCount = 32
 	bi.Header.Compression = biRGB
 
-	var bitsPtr uintptr
-	hColor, _, _ := procCreateDIBSection.Call(memDC, uintptr(unsafe.Pointer(&bi)), dibRGBColors, uintptr(unsafe.Pointer(&bitsPtr)), 0, 0)
-	if hColor == 0 || bitsPtr == 0 {
+	var bitsPtr unsafe.Pointer
+	hColor, _, _ := procCreateDIBSection.Call(screenDC, uintptr(unsafe.Pointer(&bi)), dibRGBColors, uintptr(unsafe.Pointer(&bitsPtr)), 0, 0)
+	if hColor == 0 || bitsPtr == nil {
+		if hColor != 0 {
+			procDeleteObject.Call(hColor)
+		}
 		return 0
 	}
 	defer procDeleteObject.Call(hColor)
 
-	pix := make([]byte, sz*sz*4)
+	pix := unsafe.Slice((*byte)(bitsPtr), sz*sz*4)
 	cx, cy := float64(sz-1)/2.0, float64(sz-1)/2.0
 	for y := 0; y < sz; y++ {
 		for x := 0; x < sz; x++ {
@@ -482,7 +529,6 @@ func createDotIcon(ringR, ringG, ringB, coreR, coreG, coreB uint8) uintptr {
 			}
 		}
 	}
-	procRtlMoveMemory.Call(bitsPtr, uintptr(unsafe.Pointer(&pix[0])), uintptr(len(pix)))
 
 	hMask, _, _ := procCreateBitmap.Call(sz, sz, 1, 1, 0)
 	if hMask == 0 {

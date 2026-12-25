@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,6 +23,7 @@ var (
 	dwmapi  = windows.NewLazySystemDLL("dwmapi.dll")
 
 	procEnumWindows              = user32.NewProc("EnumWindows")
+	procIsWindow                 = user32.NewProc("IsWindow")
 	procIsWindowVisible          = user32.NewProc("IsWindowVisible")
 	procGetWindowTextW           = user32.NewProc("GetWindowTextW")
 	procGetWindowTextLengthW     = user32.NewProc("GetWindowTextLengthW")
@@ -49,75 +52,115 @@ const (
 
 	swpNoSize     = 0x0001
 	swpNoMove     = 0x0002
-	swpNoZOrder   = 0x0004
 	swpShowWindow = 0x0040
 	wmClose       = 0x0010
 	dwmwaCloaked  = 14
 
 	hwndTop       = uintptr(0)
-	hwndTopMost   = ^uintptr(0)     // (HWND)-1
-	hwndNoTopMost = ^uintptr(1)     // (HWND)-2
+	hwndTopMost   = ^uintptr(0) // (HWND)-1
+	hwndNoTopMost = ^uintptr(1) // (HWND)-2
 	asfwAny       = uintptr(0xFFFFFFFF)
 )
+
+// Package-level EnumWindows callback avoids exhausting Go's 2000-slot callback table on Windows.
+type enumWindowsState struct {
+	fg          uintptr
+	filterLower string
+	hasDwm      bool
+	pidNames    map[uint32]string
+	list        []WindowInfo
+}
+
+var (
+	enumWinOnce sync.Once
+	enumWinCB   uintptr
+	enumWinSeq  atomic.Uintptr
+	enumWinMap  sync.Map
+)
+
+func getEnumWindowsCB() uintptr {
+	enumWinOnce.Do(func() {
+		enumWinCB = syscall.NewCallback(enumWindowsProc)
+	})
+	return enumWinCB
+}
+
+func enumWindowsProc(hwnd uintptr, lParam uintptr) uintptr {
+	v, ok := enumWinMap.Load(lParam)
+	if !ok {
+		return 0
+	}
+	st := v.(*enumWindowsState)
+
+	if r, _, _ := procIsWindowVisible.Call(hwnd); r == 0 {
+		return 1
+	}
+	// Skip DWM-cloaked UWP windows that aren't actually visible on screen.
+	if st.hasDwm {
+		var cloaked uint32
+		hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
+		if hr == 0 && cloaked != 0 {
+			return 1
+		}
+	}
+
+	title := getWindowTitle(hwnd)
+	if title == "" {
+		return 1
+	}
+
+	var pid uint32
+	procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	procName, cached := st.pidNames[pid]
+	if !cached {
+		procName = queryProcessName(pid)
+		st.pidNames[pid] = procName
+	}
+
+	if st.filterLower != "" {
+		if !strings.Contains(strings.ToLower(title), st.filterLower) &&
+			!strings.Contains(strings.ToLower(procName), st.filterLower) {
+			return 1
+		}
+	}
+
+	var rect winRect
+	procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rect)))
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	zoomed, _, _ := procIsZoomed.Call(hwnd)
+
+	st.list = append(st.list, WindowInfo{
+		Handle:    uint64(hwnd),
+		Title:     title,
+		Process:   procName,
+		PID:       pid,
+		X:         int(rect.Left),
+		Y:         int(rect.Top),
+		Width:     int(rect.Right - rect.Left),
+		Height:    int(rect.Bottom - rect.Top),
+		Active:    hwnd == st.fg,
+		Minimized: iconic != 0,
+		Maximized: zoomed != 0,
+	})
+	return 1
+}
 
 // ListWindows enumerates visible top-level desktop windows (skipping cloaked background UWP windows).
 func (b *windowsBackend) ListWindows(_ context.Context, filter string) ([]WindowInfo, error) {
 	fg, _, _ := procGetForegroundWindow.Call()
-	filterLower := strings.ToLower(strings.TrimSpace(filter))
+	st := &enumWindowsState{
+		fg:          fg,
+		filterLower: strings.ToLower(strings.TrimSpace(filter)),
+		hasDwm:      procDwmGetWindowAttribute.Find() == nil,
+		pidNames:    make(map[uint32]string, 32),
+	}
 
-	var list []WindowInfo
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if r, _, _ := procIsWindowVisible.Call(hwnd); r == 0 {
-			return 1
-		}
-		// Skip DWM-cloaked UWP windows that aren't actually visible on screen.
-		if procDwmGetWindowAttribute.Find() == nil {
-			var cloaked uint32
-			hr, _, _ := procDwmGetWindowAttribute.Call(hwnd, dwmwaCloaked, uintptr(unsafe.Pointer(&cloaked)), unsafe.Sizeof(cloaked))
-			if hr == 0 && cloaked != 0 {
-				return 1
-			}
-		}
+	id := enumWinSeq.Add(1)
+	enumWinMap.Store(id, st)
+	defer enumWinMap.Delete(id)
 
-		title := getWindowTitle(hwnd)
-		if title == "" {
-			return 1
-		}
-
-		var pid uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		procName := queryProcessName(pid)
-
-		if filterLower != "" {
-			if !strings.Contains(strings.ToLower(title), filterLower) &&
-				!strings.Contains(strings.ToLower(procName), filterLower) {
-				return 1
-			}
-		}
-
-		var rect winRect
-		procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rect)))
-		iconic, _, _ := procIsIconic.Call(hwnd)
-		zoomed, _, _ := procIsZoomed.Call(hwnd)
-
-		list = append(list, WindowInfo{
-			Handle:    uint64(hwnd),
-			Title:     title,
-			Process:   procName,
-			PID:       pid,
-			X:         int(rect.Left),
-			Y:         int(rect.Top),
-			Width:     int(rect.Right - rect.Left),
-			Height:    int(rect.Bottom - rect.Top),
-			Active:    hwnd == fg,
-			Minimized: iconic != 0,
-			Maximized: zoomed != 0,
-		})
-		return 1
-	})
-
-	procEnumWindows.Call(cb, 0)
-	return list, nil
+	procEnumWindows.Call(getEnumWindowsCB(), id)
+	return st.list, nil
 }
 
 // ManageWindow focuses, resizes, minimizes, maximizes, restores, or closes a window.
@@ -135,6 +178,9 @@ func (b *windowsBackend) ManageWindow(ctx context.Context, req WindowManageReque
 	}
 	if hwnd == 0 {
 		return nil, errors.New("either handle or title_contains is required")
+	}
+	if r, _, _ := procIsWindow.Call(hwnd); r == 0 {
+		return nil, fmt.Errorf("invalid window handle %d", hwnd)
 	}
 
 	action := strings.ToLower(strings.TrimSpace(req.Action))
@@ -208,6 +254,15 @@ func (b *windowsBackend) LaunchApp(_ context.Context, target, args, workingDir s
 			return err
 		}
 	}
+
+	// ShellExecuteW expects STA COM initialization on the calling thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hr, _, _ := procCoInitializeEx.Call(0, coinitApartmentThreaded|coinitDisableOLE1DDE)
+	if hr == 0 || hr == 1 {
+		defer procCoUninitialize.Call()
+	}
+
 	r, _, callErr := procShellExecuteW.Call(
 		0,
 		uintptr(unsafe.Pointer(verbPtr)),
@@ -217,6 +272,9 @@ func (b *windowsBackend) LaunchApp(_ context.Context, target, args, workingDir s
 		swShow,
 	)
 	if r <= 32 {
+		if callErr == nil || callErr == syscall.Errno(0) {
+			return fmt.Errorf("ShellExecuteW(%q) failed (code %d)", target, r)
+		}
 		return fmt.Errorf("ShellExecuteW(%q) failed (code %d): %w", target, r, callErr)
 	}
 	return nil

@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -50,17 +52,18 @@ type shFileOpStructW struct {
 	ProgressTitle        *uint16
 }
 
-// uiaWorker keeps a single warm PowerShell + UIAutomationClient process alive so
-// InspectUI avoids the ~1.2s CLR cold-start and uses CacheRequest + FindAll for ~50ms queries.
+// uiaWorker keeps a warm PowerShell + UIAutomationClient fallback process alive if
+// native COM UIA is unavailable. Embedded on windowsBackend so instances stay isolated.
 type uiaWorker struct {
-	mu     sync.Mutex
-	closed bool
-	cmd    *exec.Cmd
-	stdin  io.WriteCloser
-	stdout *bufio.Reader
+	mu         sync.Mutex
+	closed     bool
+	stopCtx    context.Context
+	stopCancel context.CancelFunc
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	stdoutPipe io.ReadCloser
+	stdout     *bufio.Reader
 }
-
-var globalUIA = &uiaWorker{}
 
 const uiaWorkerScript = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -107,22 +110,43 @@ $interactiveOnlyCond = New-Object System.Windows.Automation.AndCondition(
   (New-Object System.Windows.Automation.OrCondition($typeConds))
 )
 
+function Escape-JsonStr([string]$s) {
+  if ([string]::IsNullOrEmpty($s)) { return "" }
+  $sb = New-Object System.Text.StringBuilder($s.Length + 8)
+  for ($k = 0; $k -lt $s.Length; $k++) {
+    $ch = $s[$k]
+    $code = [int]$ch
+    if ($code -lt 32) { [void]$sb.Append(' ') }
+    elseif ($ch -eq '"') { [void]$sb.Append('\"') }
+    elseif ($ch -eq '\') { [void]$sb.Append('\\') }
+    else { [void]$sb.Append($ch) }
+  }
+  return $sb.ToString()
+}
+
+function Normalize-Query([string]$s) {
+  if ([string]::IsNullOrEmpty($s)) { return "" }
+  return ($s.ToLowerInvariant() -replace '[\u2018\u2019]', "'" -replace '[\u201C\u201D]', '"' -replace '\s+', ' ').Trim()
+}
+
 [Console]::Out.WriteLine("READY")
 [Console]::Out.Flush()
 
 while ($null -ne ($line = [Console]::In.ReadLine())) {
-  $parts = $line.Split('|', 4)
-  if ($parts.Length -lt 3) {
-    [Console]::Out.WriteLine("[]")
-    [Console]::Out.Flush()
-    continue
-  }
-  $hwndVal = [Int64]$parts[0]
-  $maxElems = [int]$parts[1]
-  $interactiveFlag = ($parts[2] -eq '1')
-  $queryLower = ""
-  if ($parts.Length -ge 4) { $queryLower = $parts[3].Trim().ToLowerInvariant() }
   try {
+    $parts = $line.Split('|', 4)
+    if ($parts.Length -lt 3) {
+      [Console]::Out.WriteLine("[]")
+      [Console]::Out.Flush()
+      continue
+    }
+    $hwndVal = [Int64]$parts[0]
+    $maxElems = [int]$parts[1]
+    $interactiveFlag = ($parts[2] -eq '1')
+    $qNorm = ""
+    if ($parts.Length -ge 4 -and $parts[3].Trim() -ne "") {
+      $qNorm = Normalize-Query $parts[3]
+    }
     $root = [System.Windows.Automation.AutomationElement]::FromHandle([IntPtr]::new($hwndVal))
     if ($null -eq $root) {
       [Console]::Out.WriteLine("[]")
@@ -136,21 +160,25 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     } finally {
       $scope.Dispose()
     }
-    $results = New-Object System.Collections.ArrayList
+    $out = New-Object System.Text.StringBuilder(4096)
+    [void]$out.Append('[')
+    $emitted = 0
     $count = $found.Count
-    for ($i = 0; $i -lt $count -and $results.Count -lt $maxElems; $i++) {
+    for ($i = 0; $i -lt $count -and $emitted -lt $maxElems; $i++) {
       $el = $found.Item($i)
       $rect = $el.Cached.BoundingRectangle
-      if ([double]::IsInfinity($rect.Width) -or [double]::IsInfinity($rect.Height) -or $rect.Width -le 1 -or $rect.Height -le 1) {
+      if ([double]::IsNaN($rect.X) -or [double]::IsNaN($rect.Y) -or [double]::IsNaN($rect.Width) -or [double]::IsNaN($rect.Height) -or
+          [double]::IsInfinity($rect.X) -or [double]::IsInfinity($rect.Y) -or [double]::IsInfinity($rect.Width) -or [double]::IsInfinity($rect.Height) -or
+          $rect.Width -le 1 -or $rect.Height -le 1) {
         continue
       }
-      $name = ([string]$el.Cached.Name) -replace '[\x00-\x1F]', ' '
-      $aid = ([string]$el.Cached.AutomationId) -replace '[\x00-\x1F]', ' '
-      $ctype = ($el.Cached.ControlType.ProgrammaticName -replace '^ControlType\.', '') -replace '[\x00-\x1F]', ''
-      if ($queryLower -ne "") {
-        $qNorm = ($queryLower -replace '[\u2018\u2019]', "'" -replace '[\u201C\u201D]', '"' -replace '\s+', ' ').Trim()
-        $nLow = ($name.ToLowerInvariant() -replace '[\u2018\u2019]', "'" -replace '[\u201C\u201D]', '"' -replace '\s+', ' ').Trim()
-        $aLow = ($aid.ToLowerInvariant() -replace '[\u2018\u2019]', "'" -replace '[\u201C\u201D]', '"' -replace '\s+', ' ').Trim()
+      $name = [string]$el.Cached.Name
+      $aid = [string]$el.Cached.AutomationId
+      $ctype = $el.Cached.ControlType.ProgrammaticName
+      if ($ctype.StartsWith('ControlType.')) { $ctype = $ctype.Substring(12) }
+      if ($qNorm -ne "") {
+        $nLow = Normalize-Query $name
+        $aLow = Normalize-Query $aid
         if (-not $nLow.Contains($qNorm) -and -not $aLow.Contains($qNorm)) {
           continue
         }
@@ -161,26 +189,24 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
       $y = [int][math]::Round($rect.Y)
       $w = [int][math]::Round($rect.Width)
       $h = [int][math]::Round($rect.Height)
-      [void]$results.Add([pscustomobject]@{
-        name = $name
-        control_type = $ctype
-        automation_id = $aid
-        x = $x
-        y = $y
-        width = $w
-        height = $h
-        center_x = [int]($x + $w / 2)
-        center_y = [int]($y + $h / 2)
-        enabled = [bool]$el.Cached.IsEnabled
-      })
+      $cx = [int]($x + [math]::Floor($w / 2))
+      $cy = [int]($y + [math]::Floor($h / 2))
+      $en = if ([bool]$el.Cached.IsEnabled) { "true" } else { "false" }
+      if ($emitted -gt 0) { [void]$out.Append(',') }
+      [void]$out.Append('{"name":"').Append((Escape-JsonStr $name))
+      [void]$out.Append('","control_type":"').Append((Escape-JsonStr $ctype))
+      [void]$out.Append('","automation_id":"').Append((Escape-JsonStr $aid))
+      [void]$out.Append('","x":').Append($x)
+      [void]$out.Append(',"y":').Append($y)
+      [void]$out.Append(',"width":').Append($w)
+      [void]$out.Append(',"height":').Append($h)
+      [void]$out.Append(',"center_x":').Append($cx)
+      [void]$out.Append(',"center_y":').Append($cy)
+      [void]$out.Append(',"enabled":').Append($en).Append('}')
+      $emitted++
     }
-    if ($results.Count -eq 0) {
-      [Console]::Out.WriteLine("[]")
-    } elseif ($results.Count -eq 1) {
-      [Console]::Out.WriteLine("[" + ($results[0] | ConvertTo-Json -Compress -Depth 3) + "]")
-    } else {
-      [Console]::Out.WriteLine(($results | ConvertTo-Json -Compress -Depth 3))
-    }
+    [void]$out.Append(']')
+    [Console]::Out.WriteLine($out.ToString())
   } catch {
     [Console]::Out.WriteLine("[]")
   }
@@ -188,7 +214,30 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
 }
 `
 
-func (w *uiaWorker) ensureStartedLocked() error {
+func (w *uiaWorker) warmup() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.closed {
+		_ = w.ensureStartedLocked(context.Background())
+	}
+}
+
+func (w *uiaWorker) close() {
+	w.mu.Lock()
+	cancel := w.stopCancel
+	w.closed = true
+	w.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.resetLocked()
+}
+
+func (w *uiaWorker) ensureStartedLocked(ctx context.Context) error {
 	if w.closed {
 		return errors.New("UIA worker closed")
 	}
@@ -197,25 +246,35 @@ func (w *uiaWorker) ensureStartedLocked() error {
 	}
 	w.resetLocked()
 
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	w.stopCtx = stopCtx
+	w.stopCancel = stopCancel
+
 	cmd := newHiddenPowerShellCommand(nil, uiaWorkerScript)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		stopCancel()
 		return err
 	}
 	stdoutPipe, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
+		stopCancel()
 		return err
 	}
 	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdoutPipe.Close()
+		stopCancel()
 		return fmt.Errorf("start UIA worker: %w", err)
 	}
 
 	reader := bufio.NewReaderSize(stdoutPipe, 256*1024)
 	readyCh := make(chan error, 1)
 	go func() {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			readyCh <- err
+		line, readErr := reader.ReadString('\n')
+		if readErr != nil {
+			readyCh <- readErr
 			return
 		}
 		if strings.TrimSpace(line) != "READY" {
@@ -225,27 +284,68 @@ func (w *uiaWorker) ensureStartedLocked() error {
 		readyCh <- nil
 	}()
 
-	select {
-	case err := <-readyCh:
-		if err != nil {
+	cleanupFailed := func() {
+		_ = stdin.Close()
+		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
-			return err
 		}
-	case <-time.After(10 * time.Second):
-		_ = cmd.Process.Kill()
+		<-readyCh
+		_ = stdoutPipe.Close()
+		_ = cmd.Wait()
+		stopCancel()
+	}
+
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
+	select {
+	case startErr := <-readyCh:
+		if startErr != nil {
+			_ = stdin.Close()
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = stdoutPipe.Close()
+			_ = cmd.Wait()
+			stopCancel()
+			return startErr
+		}
+	case <-stopCtx.Done():
+		cleanupFailed()
+		return errors.New("UIA worker closed during startup")
+	case <-ctxDone:
+		cleanupFailed()
+		return ctx.Err()
+	case <-timer.C:
+		cleanupFailed()
 		return errors.New("timed out starting UIA worker")
 	}
 
 	w.cmd = cmd
 	w.stdin = stdin
+	w.stdoutPipe = stdoutPipe
 	w.stdout = reader
 	return nil
 }
 
 func (w *uiaWorker) resetLocked() {
+	if w.stopCancel != nil {
+		w.stopCancel()
+		w.stopCancel = nil
+		w.stopCtx = nil
+	}
 	if w.stdin != nil {
 		_ = w.stdin.Close()
 		w.stdin = nil
+	}
+	if w.stdoutPipe != nil {
+		_ = w.stdoutPipe.Close()
+		w.stdoutPipe = nil
 	}
 	if w.cmd != nil && w.cmd.Process != nil {
 		_ = w.cmd.Process.Kill()
@@ -259,7 +359,7 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if err := w.ensureStartedLocked(); err != nil {
+	if err := w.ensureStartedLocked(ctx); err != nil {
 		return nil, err
 	}
 
@@ -272,7 +372,7 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 	if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%s\n", hwnd, maxElements, interFlag, cleanQuery); err != nil {
 		// Retry once on broken pipe.
 		w.resetLocked()
-		if err := w.ensureStartedLocked(); err != nil {
+		if err := w.ensureStartedLocked(ctx); err != nil {
 			return nil, err
 		}
 		if _, err := fmt.Fprintf(w.stdin, "%d|%d|%d|%s\n", hwnd, maxElements, interFlag, cleanQuery); err != nil {
@@ -280,13 +380,15 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 		}
 	}
 
+	// Capture reader locally before spawning goroutine so w.resetLocked() setting w.stdout=nil cannot race.
+	stdout := w.stdout
 	type readRes struct {
 		line string
 		err  error
 	}
 	resCh := make(chan readRes, 1)
 	go func() {
-		line, err := w.stdout.ReadString('\n')
+		line, err := stdout.ReadString('\n')
 		resCh <- readRes{line: line, err: err}
 	}()
 
@@ -302,9 +404,17 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 		}
 		raw = strings.TrimSpace(r.line)
 	case <-timeout.C:
+		if w.cmd != nil && w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+		<-resCh
 		w.resetLocked()
 		return nil, errors.New("UIA inspect timed out")
 	case <-ctx.Done():
+		if w.cmd != nil && w.cmd.Process != nil {
+			_ = w.cmd.Process.Kill()
+		}
+		<-resCh
 		w.resetLocked()
 		return nil, ctx.Err()
 	}
@@ -321,7 +431,7 @@ func (w *uiaWorker) query(ctx context.Context, hwnd uint64, maxElements int, int
 }
 
 // sanitizeJSONControlChars strips unescaped ASCII control bytes (< 0x20, except whitespace)
-// that accessibility labels occasionally emit into PowerShell's ConvertTo-Json output.
+// that accessibility labels occasionally emit into PowerShell's JSON output.
 func sanitizeJSONControlChars(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -336,8 +446,8 @@ func sanitizeJSONControlChars(s string) string {
 	return b.String()
 }
 
-// InspectUI inspects the Windows UI Automation accessibility tree for the foreground or target window
-// using a warm persistent UIA worker with native ControlType filtering and CacheRequest + FindAll.
+// InspectUI inspects the Windows UI Automation accessibility tree for the foreground or target window.
+// Uses the native in-process COM UIA client first (~5-15ms), with automatic fallback to the warm PowerShell worker.
 func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) ([]UIElement, string, error) {
 	maxElements := opts.MaxElements
 	if maxElements <= 0 {
@@ -347,6 +457,9 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 		maxElements = 400
 	}
 
+	if opts.WindowHandle > math.MaxInt64 {
+		return nil, "", fmt.Errorf("invalid window handle %d", opts.WindowHandle)
+	}
 	hwnd := uintptr(opts.WindowHandle)
 	if hwnd == 0 {
 		hwnd, _, _ = procGetForegroundWindow.Call()
@@ -354,9 +467,20 @@ func (b *windowsBackend) InspectUI(ctx context.Context, opts UIInspectOptions) (
 	if hwnd == 0 {
 		return nil, "", errors.New("no foreground window found")
 	}
+	if r, _, _ := procIsWindow.Call(hwnd); r == 0 {
+		return nil, "", fmt.Errorf("invalid window handle %d", hwnd)
+	}
 	winTitle := getWindowTitle(hwnd)
 
-	elems, err := globalUIA.query(ctx, uint64(hwnd), maxElements, opts.InteractiveOnly, opts.Query)
+	elems, err := b.comUIA.query(ctx, hwnd, maxElements, opts.InteractiveOnly, opts.Query)
+	if err == nil {
+		return elems, winTitle, nil
+	}
+	if ctx.Err() != nil {
+		return nil, winTitle, ctx.Err()
+	}
+
+	elems, err = b.uia.query(ctx, uint64(hwnd), maxElements, opts.InteractiveOnly, opts.Query)
 	if err != nil {
 		return nil, winTitle, err
 	}
@@ -372,6 +496,12 @@ const (
 )
 
 func resolveWindowsPowerShell() string {
+	if sysDir, err := windows.GetSystemDirectory(); err == nil && strings.TrimSpace(sysDir) != "" {
+		candidate := filepath.Join(sysDir, "WindowsPowerShell", "v1.0", "powershell.exe")
+		if info, statErr := os.Stat(candidate); statErr == nil && !info.IsDir() {
+			return candidate
+		}
+	}
 	return resolveWindowsPowerShellFromRoot(os.Getenv("SystemRoot"))
 }
 
@@ -482,7 +612,7 @@ func (b *windowsBackend) Notify(ctx context.Context, title, message string) erro
 }
 
 // MediaControl sends native Windows media transport and volume keys via SendInput.
-func (b *windowsBackend) MediaControl(_ context.Context, action string, steps int) error {
+func (b *windowsBackend) MediaControl(ctx context.Context, action string, steps int) error {
 	if steps <= 0 {
 		steps = 1
 	}
@@ -518,19 +648,66 @@ func (b *windowsBackend) MediaControl(_ context.Context, action string, steps in
 		return err
 	}
 	for i := 0; i < steps; i++ {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+		}
 		if err := sendKeyTap(vk, ext); err != nil {
 			return err
 		}
-		if steps > 1 {
-			time.Sleep(25 * time.Millisecond)
+		if steps > 1 && i < steps-1 {
+			if ctx != nil {
+				if err := sleepCtx(ctx, 25*time.Millisecond); err != nil {
+					return err
+				}
+			} else {
+				time.Sleep(25 * time.Millisecond)
+			}
 		}
 	}
 	return nil
 }
 
+func validateRecyclePath(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("recycle path is required")
+	}
+	if strings.ContainsRune(path, 0) {
+		return "", errors.New("recycle path contains NUL byte")
+	}
+	if strings.ContainsAny(path, "*?") {
+		return "", errors.New("recycle path must not contain wildcards (* or ?)")
+	}
+	if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+		return "", errors.New("recycle path does not support Win32 device prefixes")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsRune(abs, 0) || strings.ContainsAny(abs, "*?") {
+		return "", errors.New("resolved recycle path contains invalid characters")
+	}
+	if strings.HasPrefix(abs, `\\`) {
+		return "", errors.New("cannot recycle UNC/network path safely (no Recycle Bin)")
+	}
+	vol := filepath.VolumeName(abs)
+	if len(vol) == 2 && vol[1] == ':' {
+		rootPtr, ptrErr := windows.UTF16PtrFromString(vol + `\`)
+		if ptrErr == nil {
+			dt, _, _ := procGetDriveTypeW.Call(uintptr(unsafe.Pointer(rootPtr)))
+			if dt != driveFixed {
+				return "", fmt.Errorf("cannot safely recycle path on non-fixed drive %s (no Recycle Bin)", vol)
+			}
+		}
+	}
+	return abs, nil
+}
+
 // RecyclePath moves a file or folder safely into the Windows Recycle Bin via SHFileOperationW.
 func (b *windowsBackend) RecyclePath(_ context.Context, path string) error {
-	abs, err := filepath.Abs(path)
+	abs, err := validateRecyclePath(path)
 	if err != nil {
 		return err
 	}
@@ -542,6 +719,7 @@ func (b *windowsBackend) RecyclePath(_ context.Context, path string) error {
 		Flags: fofAllowUndo | fofNoConfirmation | fofNoErrorUI | fofSilent,
 	}
 	r, _, _ := procSHFileOperationW.Call(uintptr(unsafe.Pointer(&op)))
+	runtime.KeepAlive(encoded)
 	if r != 0 {
 		return fmt.Errorf("SHFileOperationW recycle failed (code %d)", r)
 	}
