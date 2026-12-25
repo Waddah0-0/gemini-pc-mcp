@@ -59,6 +59,7 @@ type Engine struct {
 	rateLastRef time.Time
 
 	auditMu       sync.Mutex
+	hasAuditFile  bool
 	auditFile     *os.File
 	auditPath     string
 	auditSize     int64
@@ -127,6 +128,7 @@ func New(cfg config.PolicyConfig) (*Engine, error) {
 			return nil, fmt.Errorf("open audit log %q: %w", cfg.AuditLogPath, err)
 		}
 		e.auditFile = f
+		e.hasAuditFile = true
 		e.auditPath = cfg.AuditLogPath
 		if info, err := f.Stat(); err == nil {
 			e.auditSize = info.Size()
@@ -402,10 +404,12 @@ func (e *Engine) RecordAudit(ev AuditEvent) {
 		ev.Args = TruncateUTF8(ev.Args, defaultAuditArgsCap) + "...(truncated)"
 	}
 
-	// Marshal JSON outside the lock to minimize contention with /api/status and concurrent tool calls.
+	// Marshal JSON outside the lock only when file logging is configured.
 	var line []byte
-	if b, err := json.Marshal(ev); err == nil {
-		line = append(b, '\n')
+	if e.hasAuditFile {
+		if b, err := json.Marshal(ev); err == nil {
+			line = append(b, '\n')
+		}
 	}
 
 	e.auditMu.Lock()
