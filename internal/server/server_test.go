@@ -811,4 +811,129 @@ func TestLocalAdminCSRFAndOAuthHostValidation(t *testing.T) {
 	if rebindW.Code != http.StatusForbidden {
 		t.Fatalf("DNS-rebind /.well-known/oauth-authorization-server = %d, want 403", rebindW.Code)
 	}
+
+	// 5. /api/status requires X-Requested-With, sets security headers, and never leaks client_secret_hash.
+	_ = store.PutClient(&auth.Client{
+		ClientID:                "gpc_secret_client",
+		ClientSecretHash:        "deadbeefsecrethash",
+		ClientName:              "Confidential Client",
+		RedirectURIs:            []string{"https://client.example/cb"},
+		TokenEndpointAuthMethod: "client_secret_post",
+		Source:                  "dcr",
+	})
+
+	noHdrStatus := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/api/status", nil)
+	noHdrStatus.RemoteAddr = "127.0.0.1:54321"
+	noHdrW := httptest.NewRecorder()
+	h.ServeHTTP(noHdrW, noHdrStatus)
+	if noHdrW.Code != http.StatusForbidden {
+		t.Fatalf("GET /api/status without X-Requested-With = %d, want 403", noHdrW.Code)
+	}
+
+	okStatus := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/api/status", nil)
+	okStatus.RemoteAddr = "127.0.0.1:54321"
+	okStatus.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	okStatusW := httptest.NewRecorder()
+	h.ServeHTTP(okStatusW, okStatus)
+	if okStatusW.Code != http.StatusOK {
+		t.Fatalf("GET /api/status with header = %d, want 200", okStatusW.Code)
+	}
+	if okStatusW.Header().Get("Cache-Control") != "no-store" ||
+		okStatusW.Header().Get("X-Content-Type-Options") != "nosniff" ||
+		okStatusW.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("missing security headers on /api/status: %+v", okStatusW.Header())
+	}
+	if strings.Contains(okStatusW.Body.String(), "client_secret_hash") || strings.Contains(okStatusW.Body.String(), "deadbeefsecrethash") {
+		t.Fatalf("/api/status leaked client_secret_hash: %s", okStatusW.Body.String())
+	}
+
+	// 6. /api/revoke clears dynamic clients when X-Requested-With is provided.
+	revReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8765/api/revoke", nil)
+	revReq.RemoteAddr = "127.0.0.1:54321"
+	revReq.Header.Set("X-Requested-With", "gemini-pc-mcp")
+	revW := httptest.NewRecorder()
+	h.ServeHTTP(revW, revReq)
+	if revW.Code != http.StatusOK {
+		t.Fatalf("POST /api/revoke = %d, want 200", revW.Code)
+	}
+	if _, ok := store.GetClient("gpc_secret_client"); ok {
+		t.Fatal("POST /api/revoke did not remove dynamic client")
+	}
+
+	// 7. /healthz, /, and icon routes enforce Host validation and minimal external /healthz.
+	authSrv.SetPublicURL("https://my-tunnel.trycloudflare.com")
+
+	for _, path := range []string{"/healthz", "/", "/icon.png", "/icon.svg", "/favicon.ico", "/apple-touch-icon.png"} {
+		badHost := httptest.NewRequest(http.MethodGet, "http://evil.example"+path, nil)
+		badHost.Host = "evil.example"
+		bw := httptest.NewRecorder()
+		h.ServeHTTP(bw, badHost)
+		if bw.Code != http.StatusForbidden {
+			t.Errorf("foreign Host on %s = %d, want 403", path, bw.Code)
+		}
+	}
+
+	// Tunneled /healthz returns minimal {"status":"ok"} without version or paused state.
+	extHealth := httptest.NewRequest(http.MethodGet, "https://my-tunnel.trycloudflare.com/healthz", nil)
+	extHealth.Host = "my-tunnel.trycloudflare.com"
+	extHealth.Header.Set("X-Forwarded-For", "203.0.113.10")
+	extHealthW := httptest.NewRecorder()
+	h.ServeHTTP(extHealthW, extHealth)
+	if extHealthW.Code != http.StatusOK {
+		t.Fatalf("tunneled /healthz = %d, want 200", extHealthW.Code)
+	}
+	if strings.Contains(extHealthW.Body.String(), "version") || strings.Contains(extHealthW.Body.String(), "paused") {
+		t.Fatalf("tunneled /healthz should be minimal, got %s", extHealthW.Body.String())
+	}
+
+	// Direct loopback /healthz includes version and paused.
+	locHealth := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/healthz", nil)
+	locHealth.RemoteAddr = "127.0.0.1:54321"
+	locHealthW := httptest.NewRecorder()
+	h.ServeHTTP(locHealthW, locHealth)
+	if locHealthW.Code != http.StatusOK || !strings.Contains(locHealthW.Body.String(), "paused") {
+		t.Fatalf("loopback /healthz = %d (%s)", locHealthW.Code, locHealthW.Body.String())
+	}
+
+	// Icon routes serve valid PNG/SVG and serverIcons includes HTTPS URLs when PublicURL is set.
+	pngReq := httptest.NewRequest(http.MethodGet, "https://my-tunnel.trycloudflare.com/icon.png", nil)
+	pngReq.Host = "my-tunnel.trycloudflare.com"
+	pngW := httptest.NewRecorder()
+	h.ServeHTTP(pngW, pngReq)
+	if pngW.Code != http.StatusOK || pngW.Header().Get("Content-Type") != "image/png" {
+		t.Fatalf("GET /icon.png = %d (%s)", pngW.Code, pngW.Header().Get("Content-Type"))
+	}
+	if _, err := png.Decode(bytes.NewReader(pngW.Body.Bytes())); err != nil {
+		t.Fatalf("decoded /icon.png failed: %v", err)
+	}
+	icons := serverIcons("https://my-tunnel.trycloudflare.com/")
+	if len(icons) != 4 || icons[0].Source != "https://my-tunnel.trycloudflare.com/icon.png" || icons[1].Source != "https://my-tunnel.trycloudflare.com/icon.svg" {
+		t.Fatalf("unexpected serverIcons(publicURL): %+v", icons)
+	}
+	if localIcons := serverIcons(""); len(localIcons) != 2 {
+		t.Fatalf("expected 2 data-URI icons when publicURL empty, got %d", len(localIcons))
+	}
+
+	// 8. isDirectLoopback rejects X-Forwarded-Proto, Via, and non-loopback RemoteAddr.
+	for _, hdr := range []string{"X-Forwarded-Proto", "Via", "X-Real-IP", "Forwarded", "CF-Connecting-IP"} {
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/ui", nil)
+		r.RemoteAddr = "127.0.0.1:54321"
+		r.Header.Set(hdr, "proxy-val")
+		if isDirectLoopback(r) {
+			t.Errorf("isDirectLoopback should reject header %s", hdr)
+		}
+	}
+	nonLoop := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8765/ui", nil)
+	nonLoop.RemoteAddr = "192.168.1.50:54321"
+	if isDirectLoopback(nonLoop) {
+		t.Error("isDirectLoopback should reject non-loopback RemoteAddr")
+	}
+	ipv6Req := httptest.NewRequest(http.MethodGet, "http://[::1]:8765/healthz", nil)
+	ipv6Req.Host = "[::1]:8765"
+	ipv6Req.RemoteAddr = "[::1]:54321"
+	ipv6W := httptest.NewRecorder()
+	h.ServeHTTP(ipv6W, ipv6Req)
+	if ipv6W.Code != http.StatusOK {
+		t.Fatalf("IPv6 loopback /healthz = %d, want 200", ipv6W.Code)
+	}
 }

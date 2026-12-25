@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mcpauth "github.com/modelcontextprotocol/go-sdk/auth"
@@ -38,34 +39,39 @@ const (
 	maxPINFailures   = 5
 	pinLockoutPeriod = 5 * time.Minute
 
-	maxPendingAuth  = 256
-	maxAuthCodes    = 256
-	maxOAuthBodyLen = 32 * 1024
+	maxPendingAuth    = 256
+	maxAuthCodes      = 256
+	maxOAuthBodyLen   = 32 * 1024
+	maxClientNameLen  = 128
+	maxRedirectURIs   = 10
+	maxRedirectURILen = 512
 )
 
 type pendingAuth struct {
-	Nonce         string
-	ClientID      string
-	ClientName    string
-	RedirectURI   string
-	State         string
-	Scope         string
-	CodeChallenge string
-	Resource      string
-	ExpiresAt     time.Time
-	FailedTries   int
-	CIMDClient    *Client // persisted to Store only after PIN approval succeeds
+	Nonce               string
+	ClientID            string
+	ClientName          string
+	RedirectURI         string
+	RedirectURIProvided bool
+	State               string
+	Scope               string
+	CodeChallenge       string
+	Resource            string
+	ExpiresAt           time.Time
+	FailedTries         int
+	CIMDClient          *Client // persisted to Store only after PIN approval succeeds
 }
 
 type authCode struct {
-	Code          string
-	ClientID      string
-	ClientName    string
-	RedirectURI   string
-	Scope         string
-	CodeChallenge string
-	Resource      string
-	ExpiresAt     time.Time
+	Code                string
+	ClientID            string
+	ClientName          string
+	RedirectURI         string
+	RedirectURIProvided bool
+	Scope               string
+	CodeChallenge       string
+	Resource            string
+	ExpiresAt           time.Time
 }
 
 // Options configures the embedded OAuth 2.1 server.
@@ -87,10 +93,12 @@ type Server struct {
 	httpClient    *http.Client
 	dcrLimiter    *rate.Limiter
 	authLimiter   *rate.Limiter
+	tokenLimiter  *rate.Limiter
 	revokeLimiter *rate.Limiter
 
 	mu             sync.RWMutex
 	publicURL      string
+	publicHost     string
 	pairingSecret  string
 	isPassphrase   bool
 	pending        map[string]*pendingAuth
@@ -129,6 +137,7 @@ func NewServer(opts Options) (*Server, error) {
 		httpClient = newSafeCIMDHTTPClient()
 	}
 
+	pubURL := strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/")
 	s := &Server{
 		cfg:           opts.Config,
 		policyProfile: opts.PolicyProfile,
@@ -138,15 +147,18 @@ func NewServer(opts Options) (*Server, error) {
 		httpClient:    httpClient,
 		dcrLimiter:    rate.NewLimiter(rate.Every(6*time.Second), 10),
 		authLimiter:   rate.NewLimiter(rate.Every(2*time.Second), 15),
+		tokenLimiter:  rate.NewLimiter(rate.Every(500*time.Millisecond), 30),
 		revokeLimiter: rate.NewLimiter(rate.Every(2*time.Second), 15),
-		publicURL:     strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
+		publicURL:     pubURL,
+		publicHost:    parsePublicHost(pubURL),
 		pairingSecret: secret,
 		isPassphrase:  isPass,
 		pending:       make(map[string]*pendingAuth),
 		codes:         make(map[string]*authCode),
 	}
 
-	// Register static client if configured (for clients using manual OAuth fields).
+	// Reconcile static client with current config (removing any stale static clients).
+	var staticClient *Client
 	if cid := strings.TrimSpace(opts.Config.StaticClientID); cid != "" {
 		method := "none"
 		var secretHash string
@@ -154,24 +166,41 @@ func NewServer(opts Options) (*Server, error) {
 			method = "client_secret_post"
 			secretHash = hashSecret(csec)
 		}
-		_ = opts.Store.PutClient(&Client{
+		staticClient = &Client{
 			ClientID:                cid,
 			ClientSecretHash:        secretHash,
 			ClientName:              "Static OAuth Client",
 			TokenEndpointAuthMethod: method,
 			CreatedAt:               time.Now().UTC(),
 			Source:                  "static",
-		})
+		}
+	}
+	if err := opts.Store.ReconcileStaticClient(staticClient); err != nil {
+		return nil, fmt.Errorf("reconcile static OAuth client: %w", err)
 	}
 
 	return s, nil
 }
 
+func parsePublicHost(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Hostname())
+}
+
 // SetPublicURL updates the canonical external HTTPS base URL (e.g., after a tunnel opens).
 func (s *Server) SetPublicURL(raw string) {
+	pubURL := strings.TrimRight(strings.TrimSpace(raw), "/")
+	pubHost := parsePublicHost(pubURL)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.publicURL = strings.TrimRight(strings.TrimSpace(raw), "/")
+	s.publicURL = pubURL
+	s.publicHost = pubHost
 }
 
 // PublicURL returns the currently configured external base URL.
@@ -181,24 +210,18 @@ func (s *Server) PublicURL() string {
 	return s.publicURL
 }
 
+// PublicHost returns the cached lowercased hostname of PublicURL, or "" if unset.
+func (s *Server) PublicHost() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.publicHost
+}
+
 // PairingSecret returns the active Pairing PIN or indicates if a custom passphrase is used.
 func (s *Server) PairingSecret() (secret string, isPassphrase bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.pairingSecret, s.isPassphrase
-}
-
-// RotatePairingPIN generates a fresh 6-digit pairing PIN (only if not using a fixed passphrase).
-func (s *Server) RotatePairingPIN() (string, error) {
-	pin, err := generatePairingPIN()
-	if err != nil {
-		return "", err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pairingSecret = pin
-	s.isPassphrase = false
-	return pin, nil
 }
 
 // Store returns the underlying persistent store.
@@ -237,25 +260,34 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 	mux.Handle("/oauth/revoke", withCORS(http.HandlerFunc(s.handleRevoke)))
 }
 
+type cachedBearerHandler struct {
+	base    string
+	handler http.Handler
+}
+
 // RequireBearerMiddleware wraps an MCP HTTP handler with RFC 9728 + OAuth 2.1 bearer verification.
 func (s *Server) RequireBearerMiddleware(next http.Handler) http.Handler {
+	var cache atomic.Pointer[cachedBearerHandler]
 	return withCORS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		base := s.BaseURL(r)
+		if c := cache.Load(); c != nil && c.base == base {
+			c.handler.ServeHTTP(w, r)
+			return
+		}
 		mw := mcpauth.RequireBearerToken(s.VerifyToken, &mcpauth.RequireBearerTokenOptions{
 			ResourceMetadataURL: base + "/.well-known/oauth-protected-resource",
 			ClockSkew:           30 * time.Second,
 		})
-		mw(next).ServeHTTP(w, r)
+		h := mw(next)
+		cache.Store(&cachedBearerHandler{base: base, handler: h})
+		h.ServeHTTP(w, r)
 	}))
 }
 
 // VerifyToken implements github.com/modelcontextprotocol/go-sdk/auth.TokenVerifier.
 func (s *Server) VerifyToken(ctx context.Context, token string, req *http.Request) (*mcpauth.TokenInfo, error) {
-	rec, ok := s.store.GetAccessToken(token)
+	rec, cl, ok := s.store.LookupAccessTokenWithClient(token)
 	if !ok {
-		return nil, mcpauth.ErrInvalidToken
-	}
-	if time.Now().After(rec.ExpiresAt) {
 		return nil, mcpauth.ErrInvalidToken
 	}
 	// RFC 8707 resource audience check (if the token was bound to a resource).
@@ -269,12 +301,12 @@ func (s *Server) VerifyToken(ctx context.Context, token string, req *http.Reques
 		"client_name": rec.ClientName,
 		"resource":    rec.Resource,
 	}
-	if cl, found := s.store.GetClient(rec.ClientID); found && cl != nil {
+	if cl != nil {
 		if extra["client_name"] == "" && cl.ClientName != "" {
 			extra["client_name"] = cl.ClientName
 		}
 		if len(cl.RedirectURIs) > 0 {
-			extra["redirect_uris"] = append([]string(nil), cl.RedirectURIs...)
+			extra["redirect_uris"] = cl.RedirectURIs
 		}
 	}
 	if req != nil {
@@ -334,8 +366,6 @@ func (s *Server) handleAuthServerMetadata(w http.ResponseWriter, r *http.Request
 type dcrRequest struct {
 	ClientName              string   `json:"client_name"`
 	RedirectURIs            []string `json:"redirect_uris"`
-	GrantTypes              []string `json:"grant_types"`
-	ResponseTypes           []string `json:"response_types"`
 	TokenEndpointAuthMethod string   `json:"token_endpoint_auth_method"`
 }
 
@@ -343,7 +373,6 @@ type dcrResponse struct {
 	ClientID                string   `json:"client_id"`
 	ClientSecret            string   `json:"client_secret,omitempty"`
 	ClientIDIssuedAt        int64    `json:"client_id_issued_at"`
-	ClientSecretExpiresAt   int64    `json:"client_secret_expires_at,omitempty"`
 	ClientName              string   `json:"client_name,omitempty"`
 	RedirectURIs            []string `json:"redirect_uris"`
 	GrantTypes              []string `json:"grant_types"`
@@ -366,19 +395,28 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req dcrRequest
-	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&req); err != nil {
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxOAuthBodyLen)).Decode(&req); err != nil {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "invalid JSON body")
 		return
 	}
-	if len(req.RedirectURIs) == 0 {
-		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect_uris must contain at least one URI")
+	if len(req.RedirectURIs) == 0 || len(req.RedirectURIs) > maxRedirectURIs {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", fmt.Sprintf("redirect_uris must contain 1 to %d URIs", maxRedirectURIs))
 		return
 	}
 	for _, ru := range req.RedirectURIs {
-		if !isValidRedirectURI(ru) {
-			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect URI must be https, loopback http, or a custom app scheme")
+		if len(ru) > maxRedirectURILen || !isValidRedirectURI(ru) {
+			writeOAuthError(w, http.StatusBadRequest, "invalid_redirect_uri", "redirect URI must be https, loopback http, or a valid custom app scheme")
 			return
 		}
+	}
+
+	name := strings.TrimSpace(req.ClientName)
+	if len(name) > maxClientNameLen {
+		writeOAuthError(w, http.StatusBadRequest, "invalid_client_metadata", "client_name exceeds maximum length")
+		return
+	}
+	if name == "" {
+		name = "MCP Client"
 	}
 
 	authMethod := strings.TrimSpace(req.TokenEndpointAuthMethod)
@@ -407,11 +445,6 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		secretHash = hashSecret(rawSecret)
-	}
-
-	name := strings.TrimSpace(req.ClientName)
-	if name == "" {
-		name = "MCP Client"
 	}
 
 	now := time.Now().UTC()
@@ -482,11 +515,13 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	}
 	client, err := s.resolveClient(r.Context(), clientID)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("unknown or invalid client_id: %v", err), http.StatusBadRequest)
+		fmt.Fprintf(os.Stderr, "[%s] OAUTH /oauth/authorize -> 400 client resolution failed\n", time.Now().Format("15:04:05"))
+		http.Error(w, "unknown or invalid client_id", http.StatusBadRequest)
 		return
 	}
 
-	if redirectURI == "" {
+	redirectProvided := redirectURI != ""
+	if !redirectProvided {
 		if len(client.RedirectURIs) == 1 {
 			redirectURI = client.RedirectURIs[0]
 		} else {
@@ -521,15 +556,16 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pa := &pendingAuth{
-		Nonce:         nonce,
-		ClientID:      client.ClientID,
-		ClientName:    client.ClientName,
-		RedirectURI:   redirectURI,
-		State:         state,
-		Scope:         scope,
-		CodeChallenge: codeChallenge,
-		Resource:      resource,
-		ExpiresAt:     time.Now().Add(5 * time.Minute),
+		Nonce:               nonce,
+		ClientID:            client.ClientID,
+		ClientName:          client.ClientName,
+		RedirectURI:         redirectURI,
+		RedirectURIProvided: redirectProvided,
+		State:               state,
+		Scope:               scope,
+		CodeChallenge:       codeChallenge,
+		Resource:            resource,
+		ExpiresAt:           time.Now().Add(5 * time.Minute),
 	}
 	if client.Source == "cimd" {
 		if _, stored := s.store.GetClient(client.ClientID); !stored {
@@ -555,7 +591,45 @@ func (s *Server) handleAuthorizeGET(w http.ResponseWriter, r *http.Request) {
 	s.renderConsentPage(w, pa, "")
 }
 
+func (s *Server) isSameOriginAuthorizePOST(r *http.Request) bool {
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		ou, err := url.Parse(origin)
+		if err != nil || (ou.Scheme != "http" && ou.Scheme != "https") || ou.Host == "" {
+			return false
+		}
+		if pub := s.PublicURL(); pub != "" {
+			pu, err := url.Parse(pub)
+			if err != nil || !strings.EqualFold(ou.Host, pu.Host) || !strings.EqualFold(ou.Scheme, pu.Scheme) {
+				return false
+			}
+		} else if !strings.EqualFold(ou.Host, r.Host) {
+			return false
+		}
+	}
+	return true
+}
+
+func sleepContext(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-ctx.Done():
+	}
+}
+
 func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
+	if s.authLimiter != nil && !s.authLimiter.Allow() {
+		http.Error(w, "too many authorization requests; try again shortly", http.StatusTooManyRequests)
+		return
+	}
+	if !s.isSameOriginAuthorizePOST(r) {
+		http.Error(w, "forbidden: cross-origin authorization submission", http.StatusForbidden)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthBodyLen)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "invalid form submission", http.StatusBadRequest)
@@ -614,12 +688,12 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		if locked || pa.FailedTries >= maxPINFailures {
 			delete(s.pending, nonce)
 			s.mu.Unlock()
-			time.Sleep(500 * time.Millisecond)
+			sleepContext(r.Context(), 500*time.Millisecond)
 			redirectWithError(w, r, pa.RedirectURI, pa.State, s.BaseURL(r), "access_denied", "too many invalid pairing PIN attempts")
 			return
 		}
 		s.mu.Unlock()
-		time.Sleep(500 * time.Millisecond)
+		sleepContext(r.Context(), 500*time.Millisecond)
 		s.renderConsentPage(w, pa, fmt.Sprintf("Invalid Pairing PIN / Passphrase (%d attempts left).", remaining))
 		return
 	}
@@ -639,14 +713,15 @@ func (s *Server) handleAuthorizePOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.codes[codeStr] = &authCode{
-		Code:          codeStr,
-		ClientID:      pa.ClientID,
-		ClientName:    pa.ClientName,
-		RedirectURI:   pa.RedirectURI,
-		Scope:         pa.Scope,
-		CodeChallenge: pa.CodeChallenge,
-		Resource:      pa.Resource,
-		ExpiresAt:     time.Now().Add(2 * time.Minute),
+		Code:                codeStr,
+		ClientID:            pa.ClientID,
+		ClientName:          pa.ClientName,
+		RedirectURI:         pa.RedirectURI,
+		RedirectURIProvided: pa.RedirectURIProvided,
+		Scope:               pa.Scope,
+		CodeChallenge:       pa.CodeChallenge,
+		Resource:            pa.Resource,
+		ExpiresAt:           time.Now().Add(2 * time.Minute),
 	}
 	s.mu.Unlock()
 
@@ -689,29 +764,37 @@ func (s *Server) handleToken(w http.ResponseWriter, r *http.Request) {
 		s.writeTokenError(w, http.StatusMethodNotAllowed, "", "", "invalid_request", "method not allowed")
 		return
 	}
+	if s.tokenLimiter != nil && !s.tokenLimiter.Allow() {
+		s.writeTokenError(w, http.StatusTooManyRequests, "", "", "temporarily_unavailable", "too many token requests")
+		return
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Pragma", "no-cache")
 
-	params, err := parseTokenParams(r)
+	params, err := parseTokenParams(w, r)
 	if err != nil {
 		s.writeTokenError(w, http.StatusBadRequest, "", "", "invalid_request", err.Error())
 		return
 	}
 
-	clientID, clientSecret := extractClientAuth(r, params)
+	clientID, clientSecret, authMethod, err := extractClientAuth(r, params)
+	if err != nil {
+		s.writeTokenError(w, http.StatusBadRequest, "", clientID, "invalid_request", err.Error())
+		return
+	}
 	grantType := params.Get("grant_type")
 
 	switch grantType {
 	case "authorization_code":
-		s.handleAuthCodeGrant(w, r, clientID, clientSecret, params)
+		s.handleAuthCodeGrant(w, r, clientID, clientSecret, authMethod, params)
 	case "refresh_token":
-		s.handleRefreshGrant(w, r, clientID, clientSecret, params)
+		s.handleRefreshGrant(w, r, clientID, clientSecret, authMethod, params)
 	default:
 		s.writeTokenError(w, http.StatusBadRequest, "", clientID, "unsupported_grant_type", "only authorization_code and refresh_token are supported")
 	}
 }
 
-func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, clientID, clientSecret string, params url.Values) {
+func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, clientID, clientSecret, authMethod string, params url.Values) {
 	codeStr := strings.TrimSpace(params.Get("code"))
 	redirectURI := strings.TrimSpace(params.Get("redirect_uri"))
 	codeVerifier := strings.TrimSpace(params.Get("code_verifier"))
@@ -747,8 +830,12 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 		s.writeTokenError(w, http.StatusUnauthorized, "authorization_code", clientID, "invalid_client", "unknown client")
 		return
 	}
-	if err := verifyClientSecret(client, clientSecret); err != nil {
+	if err := verifyClientSecret(client, clientSecret, authMethod); err != nil {
 		s.writeTokenError(w, http.StatusUnauthorized, "authorization_code", clientID, "invalid_client", err.Error())
+		return
+	}
+	if ac.RedirectURIProvided && redirectURI == "" {
+		s.writeTokenError(w, http.StatusBadRequest, "authorization_code", clientID, "invalid_grant", "redirect_uri is required")
 		return
 	}
 	if redirectURI != "" && redirectURI != ac.RedirectURI {
@@ -779,7 +866,7 @@ func (s *Server) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, cli
 	s.issueAndRespondTokens(w, "authorization_code", client, strings.Fields(ac.Scope), boundResource, "")
 }
 
-func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clientID, clientSecret string, params url.Values) {
+func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clientID, clientSecret, authMethod string, params url.Values) {
 	rawRefresh := strings.TrimSpace(params.Get("refresh_token"))
 	if rawRefresh == "" {
 		s.writeTokenError(w, http.StatusBadRequest, "refresh_token", clientID, "invalid_request", "refresh_token is required")
@@ -802,7 +889,7 @@ func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clie
 		s.writeTokenError(w, http.StatusUnauthorized, "refresh_token", clientID, "invalid_client", "client no longer registered")
 		return
 	}
-	if err := verifyClientSecret(client, clientSecret); err != nil {
+	if err := verifyClientSecret(client, clientSecret, authMethod); err != nil {
 		s.writeTokenError(w, http.StatusUnauthorized, "refresh_token", clientID, "invalid_client", err.Error())
 		return
 	}
@@ -817,7 +904,11 @@ func (s *Server) handleRefreshGrant(w http.ResponseWriter, r *http.Request, clie
 	}
 	// Confidential clients can retry a lost response. Public clients must rotate.
 	if !isConfidentialClient(client) {
-		consumed, ok := s.store.ConsumeRefreshToken(rawRefresh)
+		consumed, ok, err := s.store.ConsumeRefreshToken(rawRefresh)
+		if err != nil {
+			s.writeTokenError(w, http.StatusInternalServerError, "refresh_token", clientID, "server_error", "failed to persist token rotation")
+			return
+		}
 		if !ok || time.Now().After(consumed.ExpiresAt) {
 			s.writeTokenError(w, http.StatusBadRequest, "refresh_token", clientID, "invalid_grant", "refresh_token is invalid or expired")
 			return
@@ -899,7 +990,7 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request) {
 		writeOAuthError(w, http.StatusTooManyRequests, "temporarily_unavailable", "too many token revocation requests")
 		return
 	}
-	params, err := parseTokenParams(r)
+	params, err := parseTokenParams(w, r)
 	if err == nil {
 		if tok := strings.TrimSpace(params.Get("token")); tok != "" {
 			_ = s.store.RevokeToken(tok)
@@ -921,7 +1012,8 @@ func (s *Server) resolveClient(ctx context.Context, clientID string) (*Client, e
 
 func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client, error) {
 	u, err := url.Parse(clientURL)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.Path == "" || u.Path == "/" {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.Path == "" || u.Path == "/" ||
+		u.User != nil || u.Fragment != "" || (u.Port() != "" && u.Port() != "443") {
 		return nil, errors.New("invalid CIMD client_id URL")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, clientURL, nil)
@@ -949,15 +1041,21 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 	if doc.ClientID != clientURL {
 		return nil, errors.New("CIMD client_id mismatch")
 	}
-	if len(doc.RedirectURIs) == 0 {
-		return nil, errors.New("CIMD metadata missing redirect_uris")
+	if authMethod := strings.TrimSpace(doc.TokenEndpointAuthMethod); authMethod != "" && authMethod != "none" {
+		return nil, errors.New("CIMD client must use token_endpoint_auth_method=none")
+	}
+	if len(doc.RedirectURIs) == 0 || len(doc.RedirectURIs) > maxRedirectURIs {
+		return nil, errors.New("CIMD metadata missing or excessive redirect_uris")
 	}
 	for _, ru := range doc.RedirectURIs {
-		if !isValidRedirectURI(ru) {
+		if len(ru) > maxRedirectURILen || !isValidRedirectURI(ru) {
 			return nil, errors.New("CIMD metadata contains invalid redirect_uri")
 		}
 	}
-	name := doc.ClientName
+	name := strings.TrimSpace(doc.ClientName)
+	if len(name) > maxClientNameLen {
+		return nil, errors.New("CIMD client_name exceeds maximum length")
+	}
 	if name == "" {
 		name = u.Host
 	}
@@ -972,10 +1070,22 @@ func (s *Server) fetchCIMDClient(ctx context.Context, clientURL string) (*Client
 	return c, nil
 }
 
-var (
-	cgnatPrefix = netip.MustParsePrefix("100.64.0.0/10")
-	nat64Prefix = netip.MustParsePrefix("64:ff9b::/96")
-)
+var nonPublicIPPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),       // RFC 1122 "this network"
+	netip.MustParsePrefix("100.64.0.0/10"),   // RFC 6598 CGNAT / Tailscale
+	netip.MustParsePrefix("192.0.0.0/24"),    // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.0.2.0/24"),    // RFC 5737 TEST-NET-1
+	netip.MustParsePrefix("198.18.0.0/15"),   // RFC 2544 benchmarking
+	netip.MustParsePrefix("198.51.100.0/24"), // RFC 5737 TEST-NET-2
+	netip.MustParsePrefix("203.0.113.0/24"),  // RFC 5737 TEST-NET-3
+	netip.MustParsePrefix("240.0.0.0/4"),     // RFC 1112 reserved / Class E
+	netip.MustParsePrefix("64:ff9b::/96"),    // RFC 6052 NAT64 well-known
+	netip.MustParsePrefix("64:ff9b:1::/48"),  // RFC 8215 NAT64 local-use
+	netip.MustParsePrefix("100::/64"),        // RFC 6666 discard-only
+	netip.MustParsePrefix("2001::/23"),       // RFC 2928 / Teredo / IETF protocol assignments
+	netip.MustParsePrefix("2001:db8::/32"),   // RFC 3849 documentation
+	netip.MustParsePrefix("2002::/16"),       // RFC 3056 6to4
+}
 
 func isPublicGlobalIP(ip net.IP) bool {
 	addr, ok := netip.AddrFromSlice(ip)
@@ -985,8 +1095,13 @@ func isPublicGlobalIP(ip net.IP) bool {
 	addr = addr.Unmap()
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() ||
 		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() ||
-		addr.IsUnspecified() || cgnatPrefix.Contains(addr) || nat64Prefix.Contains(addr) {
+		addr.IsUnspecified() {
 		return false
+	}
+	for _, p := range nonPublicIPPrefixes {
+		if p.Contains(addr) {
+			return false
+		}
 	}
 	return true
 }
@@ -994,6 +1109,11 @@ func isPublicGlobalIP(ip net.IP) bool {
 func newSafeCIMDHTTPClient() *http.Client {
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
 	transport := &http.Transport{
+		Proxy:                 nil,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   5 * time.Second,
+		ResponseHeaderTimeout: 5 * time.Second,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -1070,9 +1190,7 @@ func (s *Server) renderConsentPage(w http.ResponseWriter, pa *pendingAuth, errMs
 	data := struct {
 		Nonce        string
 		ClientName   string
-		ClientID     string
 		RedirectHost string
-		Scope        string
 		Profile      string
 		HostName     string
 		IsPassphrase bool
@@ -1080,9 +1198,7 @@ func (s *Server) renderConsentPage(w http.ResponseWriter, pa *pendingAuth, errMs
 	}{
 		Nonce:        pa.Nonce,
 		ClientName:   pa.ClientName,
-		ClientID:     pa.ClientID,
 		RedirectHost: redirectHost,
-		Scope:        pa.Scope,
 		Profile:      s.policyProfile,
 		HostName:     hostnameOrDefault(),
 		IsPassphrase: isPass,
@@ -1093,7 +1209,7 @@ func (s *Server) renderConsentPage(w http.ResponseWriter, pa *pendingAuth, errMs
 	w.Header().Set("X-Frame-Options", "DENY")
 	// Note: intentionally omit form-action 'self' because Chromium enforces form-action
 	// across HTTP 302 redirects, which would block the OAuth callback to external clients.
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'")
 	_ = consentTmpl.Execute(w, data)
 }
 
@@ -1258,12 +1374,15 @@ func isConfidentialClient(c *Client) bool {
 	return c != nil && c.TokenEndpointAuthMethod != "none" && c.ClientSecretHash != ""
 }
 
-func verifyClientSecret(client *Client, providedSecret string) error {
+func verifyClientSecret(client *Client, providedSecret, usedMethod string) error {
 	if !isConfidentialClient(client) {
 		return nil
 	}
 	if providedSecret == "" {
 		return errors.New("client_secret required")
+	}
+	if usedMethod != "" && client.TokenEndpointAuthMethod != "" && usedMethod != client.TokenEndpointAuthMethod {
+		return errors.New("client authentication method mismatch")
 	}
 	gotHash := hashSecret(providedSecret)
 	if subtle.ConstantTimeCompare([]byte(gotHash), []byte(client.ClientSecretHash)) != 1 {
@@ -1272,14 +1391,31 @@ func verifyClientSecret(client *Client, providedSecret string) error {
 	return nil
 }
 
-func extractClientAuth(r *http.Request, params url.Values) (clientID, clientSecret string) {
+func extractClientAuth(r *http.Request, params url.Values) (clientID, clientSecret, authMethod string, err error) {
+	formID := strings.TrimSpace(params.Get("client_id"))
+	formSecret := strings.TrimSpace(params.Get("client_secret"))
 	if u, p, ok := r.BasicAuth(); ok {
-		return u, p
+		if formSecret != "" {
+			return "", "", "", errors.New("multiple client authentication methods provided")
+		}
+		if decU, uErr := url.QueryUnescape(u); uErr == nil {
+			u = decU
+		}
+		if decP, pErr := url.QueryUnescape(p); pErr == nil {
+			p = decP
+		}
+		if formID != "" && formID != u {
+			return "", "", "", errors.New("conflicting client_id in Basic auth and body")
+		}
+		return u, p, "client_secret_basic", nil
 	}
-	return strings.TrimSpace(params.Get("client_id")), strings.TrimSpace(params.Get("client_secret"))
+	if formSecret != "" {
+		return formID, formSecret, "client_secret_post", nil
+	}
+	return formID, "", "none", nil
 }
 
-func parseTokenParams(r *http.Request) (url.Values, error) {
+func parseTokenParams(w http.ResponseWriter, r *http.Request) (url.Values, error) {
 	ct := strings.ToLower(r.Header.Get("Content-Type"))
 	if strings.Contains(ct, "application/json") {
 		var raw map[string]any
@@ -1294,7 +1430,7 @@ func parseTokenParams(r *http.Request) (url.Values, error) {
 		}
 		return vals, nil
 	}
-	r.Body = http.MaxBytesReader(nil, r.Body, maxOAuthBodyLen)
+	r.Body = http.MaxBytesReader(w, r.Body, maxOAuthBodyLen)
 	if err := r.ParseForm(); err != nil {
 		return nil, errors.New("invalid form body")
 	}
@@ -1303,19 +1439,26 @@ func parseTokenParams(r *http.Request) (url.Values, error) {
 
 func isValidRedirectURI(raw string) bool {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme == "" || u.Fragment != "" {
+	if err != nil || u.Scheme == "" || u.Fragment != "" || u.User != nil {
 		return false
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme == "https" && u.Host != "" {
-		return true
-	}
-	if scheme == "http" {
+	switch scheme {
+	case "https":
+		return u.Host != ""
+	case "http":
 		host := strings.ToLower(u.Hostname())
 		return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	case "javascript", "data", "file", "vbscript", "blob", "about", "smb", "search-ms",
+		"ftp", "ws", "wss", "view-source", "chrome", "edge", "shell", "cmd", "powershell":
+		return false
+	default:
+		if strings.HasPrefix(scheme, "ms-") {
+			return false
+		}
+		// Allow custom native desktop/mobile app schemes (e.g., com.google.gemini://oauth, cursor://cb).
+		return u.Host != "" || u.Path != ""
 	}
-	// Allow custom native mobile app schemes (e.g., com.google.gemini://oauth)
-	return scheme != "javascript" && scheme != "data" && scheme != "file"
 }
 
 func normalizeResource(raw string) string {
@@ -1347,11 +1490,20 @@ func generatePairingPIN() (string, error) {
 	return raw[:3] + "-" + raw[3:], nil
 }
 
+var (
+	cachedHostnameOnce sync.Once
+	cachedHostname     string
+)
+
 func hostnameOrDefault() string {
-	if h, err := os.Hostname(); err == nil && h != "" {
-		return h
-	}
-	return "this-pc"
+	cachedHostnameOnce.Do(func() {
+		if h, err := os.Hostname(); err == nil && h != "" {
+			cachedHostname = h
+		} else {
+			cachedHostname = "this-pc"
+		}
+	})
+	return cachedHostname
 }
 
 func redirectWithError(w http.ResponseWriter, r *http.Request, redirectURI, state, issuer, errCode, desc string) {

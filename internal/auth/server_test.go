@@ -745,3 +745,268 @@ func TestStoreCapsDynamicClients(t *testing.T) {
 		t.Fatalf("stored %d dynamic clients, want cap %d", got, maxDynamicClients)
 	}
 }
+
+func TestRedirectURIAndRFC6890IPHardening(t *testing.T) {
+	moreBlockedIPs := []string{
+		"0.1.2.3",
+		"192.0.0.1",
+		"192.0.2.1",
+		"198.18.0.1",
+		"198.51.100.1",
+		"203.0.113.1",
+		"240.0.0.1",
+		"64:ff9b:1::1",
+		"100::1",
+		"2001::1",
+		"2001:db8::1",
+		"2002::1",
+	}
+	for _, raw := range moreBlockedIPs {
+		if isPublicGlobalIP(net.ParseIP(raw)) {
+			t.Errorf("expected RFC 6890 non-public IP %s to be blocked", raw)
+		}
+	}
+
+	badRedirects := []string{
+		"https:/evil.com",
+		"https:///evil.com",
+		"https://user:pass@client.example/cb",
+		"http://user:pass@127.0.0.1:8080/cb",
+		"vbscript:msgbox(1)",
+		"blob:https://evil.example/uuid",
+		"about:blank",
+		"ms-msdt:/id",
+		"search-ms:query=foo",
+		"smb://host/share",
+		"data:text/html,hi",
+	}
+	for _, bad := range badRedirects {
+		if isValidRedirectURI(bad) {
+			t.Errorf("expected redirect URI %q to be rejected", bad)
+		}
+	}
+
+	goodRedirects := []string{
+		"https://client.example/cb",
+		"http://[::1]:8080/cb",
+		"com.google.gemini://oauth/callback",
+		"cursor://anysphere.cursor/oauth",
+	}
+	for _, good := range goodRedirects {
+		if !isValidRedirectURI(good) {
+			t.Errorf("expected redirect URI %q to be allowed", good)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCIMDEndToEndAndConstraints(t *testing.T) {
+	const base = "https://server.example"
+	const cimdID = "https://app.example/oauth/client.json"
+	const cimdRedirect = "https://app.example/callback"
+
+	mockClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.String() {
+			case cimdID:
+				body := fmt.Sprintf(`{"client_id":%q,"client_name":"CIMD App","redirect_uris":[%q],"token_endpoint_auth_method":"none"}`, cimdID, cimdRedirect)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			case "https://app.example/bad-auth.json":
+				body := `{"client_id":"https://app.example/bad-auth.json","redirect_uris":["https://app.example/cb"],"token_endpoint_auth_method":"client_secret_post"}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			case "https://app.example/mismatch.json":
+				body := `{"client_id":"https://other.example/id","redirect_uris":["https://app.example/cb"]}`
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Body:       io.NopCloser(strings.NewReader(body)),
+				}, nil
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader(""))}, nil
+			}
+		}),
+	}
+
+	store, _ := NewStore("")
+	s, err := NewServer(Options{
+		Config:        config.DefaultConfig().Auth,
+		PolicyProfile: config.ProfileFull,
+		PublicURL:     base,
+		Store:         store,
+		HTTPClient:    mockClient,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	s.RegisterRoutes(mux)
+
+	// Invalid CIMD URLs (non-443 port, userinfo, fragment) and invalid docs are rejected without leaking raw errors.
+	for _, badID := range []string{
+		"https://app.example:8443/client.json",
+		"https://user:pass@app.example/client.json",
+		"https://app.example/client.json#frag",
+		"https://app.example/bad-auth.json",
+		"https://app.example/mismatch.json",
+	} {
+		q := url.Values{
+			"response_type": {"code"}, "client_id": {badID}, "redirect_uri": {cimdRedirect},
+			"code_challenge_method": {"S256"}, "code_challenge": {"abc"},
+		}
+		w := serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil), http.StatusBadRequest)
+		if strings.Contains(w.Body.String(), "mismatch") || strings.Contains(w.Body.String(), "token_endpoint_auth_method") {
+			t.Fatalf("authorize error leaked internal CIMD detail for %s: %q", badID, w.Body.String())
+		}
+	}
+
+	// Valid CIMD client is NOT persisted until PIN approval succeeds.
+	const verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte(verifier))
+	q := url.Values{
+		"response_type": {"code"}, "client_id": {cimdID}, "redirect_uri": {cimdRedirect},
+		"code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])},
+		"resource": {base + "/mcp"},
+	}
+	w := serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+q.Encode(), nil), http.StatusOK)
+	if _, stored := store.GetClient(cimdID); stored {
+		t.Fatal("CIMD client should not be persisted before PIN approval")
+	}
+	// Verify consent page CSP includes frame-ancestors 'none' and base-uri 'none' and NEVER form-action.
+	csp := w.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "frame-ancestors 'none'") || !strings.Contains(csp, "base-uri 'none'") {
+		t.Fatalf("unexpected consent CSP: %q", csp)
+	}
+	if strings.Contains(csp, "form-action") {
+		t.Fatalf("consent CSP must NOT contain form-action: %q", csp)
+	}
+
+	match := regexp.MustCompile(`name="nonce" value="([^"]+)"`).FindStringSubmatch(w.Body.String())
+	if len(match) != 2 {
+		t.Fatal("missing consent nonce")
+	}
+	pin, _ := s.PairingSecret()
+	postOAuth(t, mux, "/oauth/authorize", url.Values{
+		"nonce": {match[1]}, "decision": {"approve"}, "pin": {pin},
+	}, http.StatusFound)
+	if cl, stored := store.GetClient(cimdID); !stored || cl.Source != "cimd" {
+		t.Fatalf("CIMD client was not persisted after PIN approval: stored=%v cl=%+v", stored, cl)
+	}
+}
+
+func TestOAuthComplianceAndSecurityControls(t *testing.T) {
+	const base = "https://server.example"
+	const redirect = "https://client.example/callback"
+
+	// 1. AllowDCR=false rejects /oauth/register and omits registration_endpoint.
+	cfgNoDCR := config.DefaultConfig().Auth
+	cfgNoDCR.AllowDCR = false
+	cfgNoDCR.Passphrase = "my-strong-passphrase"
+	storeNoDCR, _ := NewStore("")
+	sNoDCR, err := NewServer(Options{
+		Config: cfgNoDCR, PolicyProfile: config.ProfileFull, PublicURL: base, Store: storeNoDCR,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	muxNoDCR := http.NewServeMux()
+	sNoDCR.RegisterRoutes(muxNoDCR)
+
+	metaW := serveOAuth(t, muxNoDCR, httptest.NewRequest(http.MethodGet, "/.well-known/oauth-authorization-server", nil), http.StatusOK)
+	if strings.Contains(metaW.Body.String(), "registration_endpoint") {
+		t.Fatal("registration_endpoint should be omitted when AllowDCR is false")
+	}
+	regReq := httptest.NewRequest(http.MethodPost, "/oauth/register", strings.NewReader(`{"redirect_uris":["https://client.example/cb"]}`))
+	serveOAuth(t, muxNoDCR, regReq, http.StatusForbidden)
+
+	// 2. DCR caps excessive redirect_uris and client_name length.
+	store, _ := NewStore("")
+	s, err := NewServer(Options{
+		Config: config.DefaultConfig().Auth, PolicyProfile: config.ProfileFull, PublicURL: base, Store: store,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	s.RegisterRoutes(mux)
+
+	tooMany := make([]string, maxRedirectURIs+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("https://client.example/cb/%d", i)
+	}
+	bTooMany, _ := json.Marshal(dcrRequest{ClientName: "App", RedirectURIs: tooMany})
+	serveOAuth(t, mux, httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(bTooMany)), http.StatusBadRequest)
+
+	bLongName, _ := json.Marshal(dcrRequest{ClientName: strings.Repeat("x", maxClientNameLen+1), RedirectURIs: []string{redirect}})
+	serveOAuth(t, mux, httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(bLongName)), http.StatusBadRequest)
+
+	// 3. Cross-origin POST /oauth/authorize rejected with 403.
+	crossPost := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader("nonce=abc&decision=approve&pin=000000"))
+	crossPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossPost.Header.Set("Origin", "https://evil.example")
+	serveOAuth(t, mux, crossPost, http.StatusForbidden)
+
+	crossSite := httptest.NewRequest(http.MethodPost, "/oauth/authorize", strings.NewReader("nonce=abc&decision=approve&pin=000000"))
+	crossSite.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	crossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	serveOAuth(t, mux, crossSite, http.StatusForbidden)
+
+	// 4. Register client_secret_post client; verify missing redirect_uri on token exchange & method mismatch are rejected.
+	regBody, _ := json.Marshal(dcrRequest{RedirectURIs: []string{redirect}, TokenEndpointAuthMethod: "client_secret_post"})
+	regW := serveOAuth(t, mux, httptest.NewRequest(http.MethodPost, "/oauth/register", bytes.NewReader(regBody)), http.StatusCreated)
+	var client dcrResponse
+	_ = json.NewDecoder(regW.Body).Decode(&client)
+
+	const verifier = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte(verifier))
+	authParams := url.Values{
+		"response_type": {"code"}, "client_id": {client.ClientID}, "redirect_uri": {redirect},
+		"code_challenge_method": {"S256"}, "code_challenge": {base64.RawURLEncoding.EncodeToString(sum[:])},
+		"resource": {base + "/mcp"}, "state": {"st1"},
+	}
+	getCode := func() string {
+		t.Helper()
+		w := serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authParams.Encode(), nil), http.StatusOK)
+		m := regexp.MustCompile(`name="nonce" value="([^"]+)"`).FindStringSubmatch(w.Body.String())
+		if len(m) != 2 {
+			t.Fatal("missing nonce")
+		}
+		pin, _ := s.PairingSecret()
+		pw := postOAuth(t, mux, "/oauth/authorize", url.Values{"nonce": {m[1]}, "decision": {"approve"}, "pin": {pin}}, http.StatusFound)
+		loc, _ := url.Parse(pw.Header().Get("Location"))
+		return loc.Query().Get("code")
+	}
+
+	// Missing redirect_uri when provided at authorize must fail.
+	code1 := getCode()
+	checkTokenError(t, mux, url.Values{
+		"grant_type": {"authorization_code"}, "code": {code1},
+		"client_id": {client.ClientID}, "client_secret": {client.ClientSecret},
+		"code_verifier": {verifier},
+	}, http.StatusBadRequest, "invalid_grant")
+
+	// Authenticating a client_secret_post client via Basic auth must fail.
+	code2 := getCode()
+	basicReq := httptest.NewRequest(http.MethodPost, "/oauth/token", strings.NewReader(url.Values{
+		"grant_type": {"authorization_code"}, "code": {code2}, "redirect_uri": {redirect}, "code_verifier": {verifier},
+	}.Encode()))
+	basicReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	basicReq.SetBasicAuth(client.ClientID, client.ClientSecret)
+	serveOAuth(t, mux, basicReq, http.StatusUnauthorized)
+
+	// Decision=deny redirects with access_denied.
+	denyW := serveOAuth(t, mux, httptest.NewRequest(http.MethodGet, "/oauth/authorize?"+authParams.Encode(), nil), http.StatusOK)
+	dm := regexp.MustCompile(`name="nonce" value="([^"]+)"`).FindStringSubmatch(denyW.Body.String())
+	denyPost := postOAuth(t, mux, "/oauth/authorize", url.Values{"nonce": {dm[1]}, "decision": {"deny"}}, http.StatusFound)
+	if !strings.Contains(denyPost.Header().Get("Location"), "error=access_denied") {
+		t.Fatalf("expected access_denied on deny, got %s", denyPost.Header().Get("Location"))
+	}
+}

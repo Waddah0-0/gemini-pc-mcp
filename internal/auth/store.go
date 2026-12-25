@@ -49,9 +49,10 @@ type persistedState struct {
 
 // Store persists OAuth clients and hashed tokens (DPAPI-encrypted on Windows).
 type Store struct {
-	mu       sync.RWMutex
-	filePath string
-	state    persistedState
+	mu         sync.RWMutex
+	filePath   string
+	dirCreated bool
+	state      persistedState
 }
 
 // NewStore opens or creates the encrypted OAuth state store at filePath.
@@ -82,6 +83,7 @@ func NewStore(filePath string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decrypt oauth state: %w", err)
 	}
+	defer clear(plain)
 	if err := json.Unmarshal(plain, &s.state); err != nil {
 		return nil, fmt.Errorf("decode oauth state: %w", err)
 	}
@@ -102,22 +104,46 @@ func (s *Store) saveLocked() error {
 	if s.filePath == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.filePath), 0o700); err != nil {
-		return fmt.Errorf("create state dir: %w", err)
+	dir := filepath.Dir(s.filePath)
+	if !s.dirCreated {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return fmt.Errorf("create state dir: %w", err)
+		}
+		s.dirCreated = true
 	}
 	plain, err := json.Marshal(s.state)
 	if err != nil {
 		return err
 	}
+	defer clear(plain)
 	enc, err := protectData(plain)
 	if err != nil {
 		return err
 	}
-	tmp := s.filePath + ".tmp"
-	if err := os.WriteFile(tmp, enc, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, "oauth_state.*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, s.filePath)
+	tmpName := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	_ = f.Chmod(0o600)
+	if _, err := f.Write(enc); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, s.filePath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *Store) pruneExpiredLocked() {
@@ -134,7 +160,82 @@ func (s *Store) pruneExpiredLocked() {
 	}
 }
 
-const maxDynamicClients = 64
+const (
+	maxDynamicClients = 64
+	maxAccessTokens   = 256
+	maxRefreshTokens  = 128
+)
+
+func cloneClient(c *Client) *Client {
+	if c == nil {
+		return nil
+	}
+	cp := *c
+	if c.RedirectURIs != nil {
+		cp.RedirectURIs = append([]string(nil), c.RedirectURIs...)
+	}
+	return &cp
+}
+
+func cloneTokenRecord(t *TokenRecord) *TokenRecord {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	if t.Scopes != nil {
+		cp.Scopes = append([]string(nil), t.Scopes...)
+	}
+	return &cp
+}
+
+func capTokenMapLocked(m map[string]*TokenRecord, limit int) {
+	for len(m) >= limit {
+		var oldestKey string
+		var oldestRec *TokenRecord
+		for k, rec := range m {
+			if oldestKey == "" || rec.IssuedAt.Before(oldestRec.IssuedAt) ||
+				(rec.IssuedAt.Equal(oldestRec.IssuedAt) && rec.ExpiresAt.Before(oldestRec.ExpiresAt)) {
+				oldestKey = k
+				oldestRec = rec
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(m, oldestKey)
+	}
+}
+
+// ReconcileStaticClient synchronizes the single configured static client, removing
+// any stale static clients left over from previous configurations.
+func (s *Store) ReconcileStaticClient(c *Client) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for id, existing := range s.state.Clients {
+		if existing != nil && existing.Source == "static" {
+			if c == nil || id != c.ClientID {
+				delete(s.state.Clients, id)
+				changed = true
+			}
+		}
+	}
+	if c != nil {
+		existing, ok := s.state.Clients[c.ClientID]
+		if !ok || existing == nil ||
+			existing.ClientSecretHash != c.ClientSecretHash ||
+			existing.TokenEndpointAuthMethod != c.TokenEndpointAuthMethod ||
+			existing.ClientName != c.ClientName ||
+			existing.Source != c.Source {
+			s.state.Clients[c.ClientID] = cloneClient(c)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return s.saveLocked()
+}
 
 func (s *Store) PutClient(c *Client) error {
 	s.mu.Lock()
@@ -176,8 +277,7 @@ func (s *Store) PutClient(c *Client) error {
 			delete(s.state.Clients, oldestID)
 		}
 	}
-	cp := *c
-	s.state.Clients[c.ClientID] = &cp
+	s.state.Clients[c.ClientID] = cloneClient(c)
 	return s.saveLocked()
 }
 
@@ -188,8 +288,7 @@ func (s *Store) GetClient(clientID string) (*Client, bool) {
 	if !ok || c == nil {
 		return nil, false
 	}
-	cp := *c
-	return &cp, true
+	return cloneClient(c), true
 }
 
 func (s *Store) ListClients() []*Client {
@@ -197,8 +296,10 @@ func (s *Store) ListClients() []*Client {
 	defer s.mu.RUnlock()
 	out := make([]*Client, 0, len(s.state.Clients))
 	for _, c := range s.state.Clients {
-		cp := *c
-		out = append(out, &cp)
+		if c == nil {
+			continue
+		}
+		out = append(out, cloneClient(c))
 	}
 	return out
 }
@@ -235,14 +336,16 @@ func (s *Store) RefreshTokens(rawRefresh string, access, refresh *TokenRecord) e
 
 func (s *Store) putTokensLocked(access, refresh *TokenRecord) error {
 	if access != nil {
-		cp := *access
-		cp.Scopes = append([]string(nil), access.Scopes...)
-		s.state.AccessTokens[access.TokenHash] = &cp
+		if _, exists := s.state.AccessTokens[access.TokenHash]; !exists {
+			capTokenMapLocked(s.state.AccessTokens, maxAccessTokens)
+		}
+		s.state.AccessTokens[access.TokenHash] = cloneTokenRecord(access)
 	}
 	if refresh != nil {
-		cp := *refresh
-		cp.Scopes = append([]string(nil), refresh.Scopes...)
-		s.state.RefreshTokens[refresh.TokenHash] = &cp
+		if _, exists := s.state.RefreshTokens[refresh.TokenHash]; !exists {
+			capTokenMapLocked(s.state.RefreshTokens, maxRefreshTokens)
+		}
+		s.state.RefreshTokens[refresh.TokenHash] = cloneTokenRecord(refresh)
 	}
 	return s.saveLocked()
 }
@@ -252,43 +355,65 @@ func (s *Store) GetAccessToken(rawToken string) (*TokenRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	rec, ok := s.state.AccessTokens[h]
-	if !ok {
+	if !ok || rec == nil {
 		return nil, false
 	}
-	cp := *rec
-	return &cp, true
+	return cloneTokenRecord(rec), true
+}
+
+// LookupAccessTokenWithClient returns a valid non-expired access token and its client under a single read lock.
+func (s *Store) LookupAccessTokenWithClient(rawToken string) (*TokenRecord, *Client, bool) {
+	h := hashSecret(rawToken)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	rec, ok := s.state.AccessTokens[h]
+	if !ok || rec == nil || time.Now().After(rec.ExpiresAt) {
+		return nil, nil, false
+	}
+	var cl *Client
+	if c, found := s.state.Clients[rec.ClientID]; found && c != nil {
+		cl = cloneClient(c)
+	}
+	return cloneTokenRecord(rec), cl, true
 }
 
 func (s *Store) GetRefreshToken(rawToken string) (*TokenRecord, bool) {
+	h := hashSecret(rawToken)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rec, ok := s.state.RefreshTokens[hashSecret(rawToken)]
-	if !ok {
+	rec, ok := s.state.RefreshTokens[h]
+	if !ok || rec == nil {
 		return nil, false
 	}
-	cp := *rec
-	cp.Scopes = append([]string(nil), rec.Scopes...)
-	return &cp, true
+	return cloneTokenRecord(rec), true
 }
 
-func (s *Store) ConsumeRefreshToken(rawToken string) (*TokenRecord, bool) {
+func (s *Store) ConsumeRefreshToken(rawToken string) (*TokenRecord, bool, error) {
 	h := hashSecret(rawToken)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, ok := s.state.RefreshTokens[h]
-	if !ok {
-		return nil, false
+	if !ok || rec == nil {
+		return nil, false, nil
 	}
 	delete(s.state.RefreshTokens, h)
-	_ = s.saveLocked()
-	cp := *rec
-	return &cp, true
+	if err := s.saveLocked(); err != nil {
+		// Restore in-memory state if persistence failed so memory and disk stay consistent.
+		s.state.RefreshTokens[h] = rec
+		return nil, false, err
+	}
+	return cloneTokenRecord(rec), true, nil
 }
 
 func (s *Store) RevokeToken(rawToken string) error {
 	h := hashSecret(rawToken)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	_, hasAccess := s.state.AccessTokens[h]
+	_, hasRefresh := s.state.RefreshTokens[h]
+	if !hasAccess && !hasRefresh {
+		return nil
+	}
 	delete(s.state.AccessTokens, h)
 	delete(s.state.RefreshTokens, h)
 	return s.saveLocked()
@@ -308,12 +433,23 @@ func (s *Store) RevokeAll() error {
 	return s.saveLocked()
 }
 
-// Stats returns counts of registered clients and active tokens.
+// Stats returns counts of registered clients and active (non-expired) tokens without mutating state.
 func (s *Store) Stats() (clients, accessTokens, refreshTokens int) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pruneExpiredLocked()
-	return len(s.state.Clients), len(s.state.AccessTokens), len(s.state.RefreshTokens)
+	now := time.Now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	clients = len(s.state.Clients)
+	for _, t := range s.state.AccessTokens {
+		if t != nil && !now.After(t.ExpiresAt) {
+			accessTokens++
+		}
+	}
+	for _, t := range s.state.RefreshTokens {
+		if t != nil && !now.After(t.ExpiresAt) {
+			refreshTokens++
+		}
+	}
+	return clients, accessTokens, refreshTokens
 }
 
 func hashSecret(raw string) string {

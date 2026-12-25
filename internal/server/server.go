@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -92,28 +93,44 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 	)
 	mux.Handle("/mcp", allowedHostMiddleware(authSrv, authSrv.RequireBearerMiddleware(mcpHandler)))
 
-	// 3. Health check and icon/favicon routes.
-	registerIconRoutes(mux)
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+	// 3. Health check and icon/favicon routes (Host-validated against DNS rebinding).
+	wrapHost := func(h http.Handler) http.Handler {
+		return allowedHostMiddleware(authSrv, h)
+	}
+	registerIconRoutes(mux, wrapHost)
+	mux.Handle("/healthz", wrapHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if isDirectLoopback(r) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":  "ok",
+				"version": Version,
+				"paused":  pol.Paused(),
+			})
+			return
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status":  "ok",
-			"version": Version,
-			"paused":  pol.Paused(),
+			"status": "ok",
 		})
-	})
+	})))
 
 	// 4. Local-only admin dashboard and control APIs (strictly blocked through any tunnel).
 	mux.Handle("/ui", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
-		_, _ = w.Write([]byte(localDashboardHTML))
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		_, _ = w.Write(localDashboardHTMLBytes)
 	})))
 
 	mux.Handle("/api/status", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setLocalAPIHeaders(w)
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !hasLocalAPIHeader(r) {
+			http.Error(w, "forbidden: missing X-Requested-With header", http.StatusForbidden)
 			return
 		}
 		pin, isPass := authSrv.PairingSecret()
@@ -121,6 +138,18 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 			pin = "(custom passphrase configured)"
 		}
 		clientsCount, accessCount, refreshCount := authSrv.Store().Stats()
+		rawClients := authSrv.Store().ListClients()
+		clients := make([]statusClientDTO, 0, len(rawClients))
+		for _, c := range rawClients {
+			clients = append(clients, statusClientDTO{
+				ClientID:                c.ClientID,
+				ClientName:              c.ClientName,
+				RedirectURIs:            c.RedirectURIs,
+				TokenEndpointAuthMethod: c.TokenEndpointAuthMethod,
+				CreatedAt:               c.CreatedAt,
+				Source:                  c.Source,
+			})
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"version":        Version,
@@ -129,7 +158,7 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 			"public_url":     authSrv.PublicURL(),
 			"mcp_url":        mcpURLFromPublic(authSrv.PublicURL()),
 			"pairing_pin":    pin,
-			"clients":        authSrv.Store().ListClients(),
+			"clients":        clients,
 			"clients_count":  clientsCount,
 			"access_tokens":  accessCount,
 			"refresh_tokens": refreshCount,
@@ -138,6 +167,7 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 	})))
 
 	mux.Handle("/api/pause", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setLocalAPIHeaders(w)
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -159,6 +189,7 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 	})))
 
 	mux.Handle("/api/revoke", loopbackOnly(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setLocalAPIHeaders(w)
 		if r.Method != http.MethodPost {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
@@ -175,7 +206,7 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "revoked"})
 	})))
 
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	mux.Handle("/", wrapHost(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
@@ -186,7 +217,7 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 		}
 		if strings.Contains(r.Header.Get("Accept"), "text/html") {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>PC Control</title><link rel="icon" type="image/png" href="/icon.png"><link rel="icon" type="image/svg+xml" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.png"></head><body>PC Control MCP (%s)</body></html>`, Version)
+			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><title>PC Control</title><link rel="icon" type="image/png" href="/icon.png"><link rel="icon" type="image/svg+xml" href="/icon.svg"><link rel="apple-touch-icon" href="/icon.png"></head><body>PC Control MCP (%s)</body></html>`, html.EscapeString(Version))
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -195,18 +226,37 @@ func NewHTTPHandler(mcpSrv *mcp.Server, authSrv *auth.Server, pol *policy.Engine
 			"version": Version,
 			"mcp":     "/mcp",
 		})
-	})
+	})))
 
 	return withRequestLog(mux)
 }
 
+type statusClientDTO struct {
+	ClientID                string    `json:"client_id"`
+	ClientName              string    `json:"client_name,omitempty"`
+	RedirectURIs            []string  `json:"redirect_uris"`
+	TokenEndpointAuthMethod string    `json:"token_endpoint_auth_method"`
+	CreatedAt               time.Time `json:"created_at"`
+	Source                  string    `json:"source"`
+}
+
+func setLocalAPIHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+}
+
 type statusRecorder struct {
 	http.ResponseWriter
-	status int
+	status      int
+	wroteHeader bool
 }
 
 func (sr *statusRecorder) WriteHeader(code int) {
-	sr.status = code
+	if !sr.wroteHeader {
+		sr.status = code
+		sr.wroteHeader = true
+	}
 	sr.ResponseWriter.WriteHeader(code)
 }
 
@@ -230,7 +280,7 @@ func withRequestLog(next http.Handler) http.Handler {
 		start := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
-		fmt.Fprintf(os.Stderr, "[%s] %s %s -> %d (%s)\n",
+		fmt.Fprintf(os.Stderr, "[%s] %s %q -> %d (%s)\n",
 			time.Now().Format("15:04:05"),
 			r.Method,
 			r.URL.Path,
@@ -258,12 +308,8 @@ func allowedHostMiddleware(authSrv *auth.Server, next http.Handler) http.Handler
 
 		allowed := reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1"
 		if !allowed {
-			if pub := authSrv.PublicURL(); pub != "" {
-				if u, err := url.Parse(pub); err == nil {
-					if strings.EqualFold(reqHost, u.Hostname()) {
-						allowed = true
-					}
-				}
+			if pubHost := authSrv.PublicHost(); pubHost != "" && reqHost == pubHost {
+				allowed = true
 			}
 		}
 		if !allowed {
@@ -318,9 +364,11 @@ func isDirectLoopback(r *http.Request) bool {
 	// Reject any proxied/tunneled request.
 	if r.Header.Get("X-Forwarded-For") != "" ||
 		r.Header.Get("X-Forwarded-Host") != "" ||
+		r.Header.Get("X-Forwarded-Proto") != "" ||
 		r.Header.Get("X-Real-IP") != "" ||
 		r.Header.Get("Forwarded") != "" ||
-		r.Header.Get("CF-Connecting-IP") != "" {
+		r.Header.Get("CF-Connecting-IP") != "" ||
+		r.Header.Get("Via") != "" {
 		return false
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -338,6 +386,8 @@ func isDirectLoopback(r *http.Request) bool {
 	reqHost = strings.ToLower(strings.Trim(reqHost, "[]"))
 	return reqHost == "127.0.0.1" || reqHost == "localhost" || reqHost == "::1"
 }
+
+var localDashboardHTMLBytes = []byte(localDashboardHTML)
 
 const localDashboardHTML = `<!doctype html>
 <html lang="en">
@@ -547,8 +597,11 @@ function renderAudit() {
 }
 
 async function refresh() {
+  if (document.hidden) return;
   try {
-    const d = await (await fetch('/api/status')).json();
+    const res = await fetch('/api/status', { headers: {'X-Requested-With':'gemini-pc-mcp'} });
+    if (!res.ok) return;
+    const d = await res.json();
     paused = !!d.paused;
     const st = document.getElementById('status');
     st.textContent = paused ? 'paused' : 'running';
@@ -564,14 +617,15 @@ async function refresh() {
 }
 
 async function togglePause() {
-  await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'}, body: JSON.stringify({ paused: !paused }) });
-  refresh();
+  const res = await fetch('/api/pause', { method: 'POST', headers: {'Content-Type':'application/json','X-Requested-With':'gemini-pc-mcp'}, body: JSON.stringify({ paused: !paused }) });
+  if (res.ok) refresh();
 }
 async function revokeAll() {
   if (!confirm('Revoke all paired clients and tokens?')) return;
-  await fetch('/api/revoke', { method: 'POST', headers: {'X-Requested-With':'gemini-pc-mcp'} });
-  refresh();
+  const res = await fetch('/api/revoke', { method: 'POST', headers: {'X-Requested-With':'gemini-pc-mcp'} });
+  if (res.ok) refresh();
 }
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
 refresh();
 setInterval(refresh, 2000);
 </script>

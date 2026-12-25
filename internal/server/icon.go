@@ -25,8 +25,9 @@ const serverIconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 
 </svg>`
 
 var (
-	iconPNGOnce sync.Once
-	iconPNGData []byte
+	iconPNGOnce        sync.Once
+	iconPNGData        []byte
+	serverIconSVGBytes = []byte(serverIconSVG)
 )
 
 // serverIconPNG generates a crisp 128x128 PNG matching serverIconSVG with zero external assets.
@@ -145,18 +146,21 @@ func serverIcons(publicURL string) []mcp.Icon {
 	return icons
 }
 
-func registerIconRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("/icon.svg", func(w http.ResponseWriter, _ *http.Request) {
+func registerIconRoutes(mux *http.ServeMux, wrap func(http.Handler) http.Handler) {
+	if wrap == nil {
+		wrap = func(h http.Handler) http.Handler { return h }
+	}
+	mux.Handle("/icon.svg", wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "image/svg+xml")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
-		_, _ = w.Write([]byte(serverIconSVG))
-	})
-	servePNG := func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(serverIconSVGBytes)
+	})))
+	servePNG := wrap(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "image/png")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		_, _ = w.Write(serverIconPNG())
-	}
-	mux.HandleFunc("/icon.png", servePNG)
-	mux.HandleFunc("/favicon.ico", servePNG)
-	mux.HandleFunc("/apple-touch-icon.png", servePNG)
+	}))
+	mux.Handle("/icon.png", servePNG)
+	mux.Handle("/favicon.ico", servePNG)
+	mux.Handle("/apple-touch-icon.png", servePNG)
 }
