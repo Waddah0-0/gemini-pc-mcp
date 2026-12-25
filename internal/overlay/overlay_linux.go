@@ -83,7 +83,7 @@ func New(opts Options) Overlay {
 		accentR:   139,
 		accentG:   92,
 		accentB:   246,
-		label:     "Gemini is controlling your PC",
+		label:     "AI is controlling your PC",
 		commands:  make(chan linuxOverlayCommand, 32),
 		stopCh:    make(chan struct{}),
 		readyCh:   make(chan struct{}),
@@ -96,14 +96,14 @@ func New(opts Options) Overlay {
 
 func (o *linuxOverlay) Pulse(label string) {
 	if strings.TrimSpace(label) == "" {
-		label = "Gemini is controlling your PC"
+		label = "AI is controlling your PC"
 	}
 	o.send(linuxOverlayCommand{kind: 1, label: label})
 }
 
 func (o *linuxOverlay) Extend(label string) {
 	if strings.TrimSpace(label) == "" {
-		label = "Gemini is controlling your PC"
+		label = "AI is controlling your PC"
 	}
 	o.send(linuxOverlayCommand{kind: 2, label: label})
 }
@@ -136,6 +136,13 @@ func (o *linuxOverlay) run() {
 		close(o.readyCh)
 		return
 	}
+	eventsDone := make(chan struct{})
+	eventsStarted := false
+	defer func() {
+		if eventsStarted {
+			<-eventsDone
+		}
+	}()
 	defer conn.Close()
 
 	width, height := int(screen.WidthInPixels), int(screen.HeightInPixels)
@@ -155,7 +162,7 @@ func (o *linuxOverlay) run() {
 		}
 	}()
 
-	_ = configureOverlayWindow(conn, window)
+	configureOverlayWindow(conn, window)
 	if err := xproto.ChangeWindowAttributesChecked(conn, screen.Root, xproto.CwEventMask,
 		[]uint32{xproto.EventMaskStructureNotify}).Check(); err != nil {
 		log.Printf("gemini overlay: watch root geometry: %v", err)
@@ -170,7 +177,11 @@ func (o *linuxOverlay) run() {
 	}
 
 	resizes := make(chan xproto.ConfigureNotifyEvent, 1)
-	go watchOverlayEvents(conn, screen.Root, resizes)
+	eventsStarted = true
+	go func() {
+		defer close(eventsDone)
+		watchOverlayEvents(conn, screen.Root, resizes)
+	}()
 	frame := o.newFrame(width, height, depth, maxPixels)
 	if err := setLinuxOverlayShape(conn, window, width, height, o.thickness); err != nil {
 		log.Printf("gemini overlay: shape: %v", err)
@@ -200,6 +211,9 @@ func (o *linuxOverlay) run() {
 		case size, ok := <-resizes:
 			if !ok {
 				return
+			}
+			if size.Width == 0 || size.Height == 0 {
+				continue
 			}
 			if width == int(size.Width) && height == int(size.Height) {
 				continue
@@ -248,7 +262,7 @@ func (o *linuxOverlay) run() {
 			}
 		case <-pulseCh:
 			phase += 0.14
-			frame.draw(conn, window, gc, byte(195+40*math.Sin(phase)))
+			frame.drawRegions(conn, window, gc, byte(195+40*math.Sin(phase)), false)
 		case <-idleCh:
 			hide()
 		}
@@ -374,39 +388,49 @@ func findOverlayVisual(screen *xproto.ScreenInfo) (byte, xproto.Visualid, bool) 
 	return screen.RootDepth, screen.RootVisual, false
 }
 
-func configureOverlayWindow(conn *xgb.Conn, window xproto.Window) error {
-	netWmWindowType, err := internOverlayAtom(conn, "_NET_WM_WINDOW_TYPE")
-	if err == nil {
-		dock, atomErr := internOverlayAtom(conn, "_NET_WM_WINDOW_TYPE_DOCK")
-		if atomErr == nil {
-			_ = xproto.ChangePropertyChecked(conn, xproto.PropModeReplace, window, netWmWindowType,
-				xproto.AtomAtom, 32, 1, uint32Bytes([]uint32{uint32(dock)})).Check()
+func configureOverlayWindow(conn *xgb.Conn, window xproto.Window) {
+	names := []string{
+		"_NET_WM_WINDOW_TYPE",
+		"_NET_WM_WINDOW_TYPE_DOCK",
+		"_NET_WM_STATE",
+		"_NET_WM_STATE_ABOVE",
+		"_NET_WM_STATE_SKIP_TASKBAR",
+		"_NET_WM_STATE_SKIP_PAGER",
+	}
+	cookies := make([]xproto.InternAtomCookie, len(names))
+	for i, name := range names {
+		cookies[i] = xproto.InternAtom(conn, false, uint16(len(name)), name)
+	}
+	atoms := make([]xproto.Atom, len(names))
+	ok := make([]bool, len(names))
+	for i, cookie := range cookies {
+		if reply, err := cookie.Reply(); err == nil {
+			atoms[i] = reply.Atom
+			ok[i] = true
 		}
 	}
-	for _, name := range []string{"_NET_WM_STATE_ABOVE", "_NET_WM_STATE_SKIP_TASKBAR", "_NET_WM_STATE_SKIP_PAGER"} {
-		state, atomErr := internOverlayAtom(conn, "_NET_WM_STATE")
-		atom, atomErr2 := internOverlayAtom(conn, name)
-		if atomErr == nil && atomErr2 == nil {
-			_ = xproto.ChangePropertyChecked(conn, xproto.PropModeAppend, window, state,
-				xproto.AtomAtom, 32, 1, uint32Bytes([]uint32{uint32(atom)})).Check()
+	if ok[0] && ok[1] {
+		_ = xproto.ChangePropertyChecked(conn, xproto.PropModeReplace, window, atoms[0],
+			xproto.AtomAtom, 32, 1, uint32Bytes([]uint32{uint32(atoms[1])})).Check()
+	}
+	if ok[2] {
+		states := make([]uint32, 0, 3)
+		for i := 3; i < len(atoms); i++ {
+			if ok[i] {
+				states = append(states, uint32(atoms[i]))
+			}
+		}
+		if len(states) > 0 {
+			_ = xproto.ChangePropertyChecked(conn, xproto.PropModeReplace, window, atoms[2],
+				xproto.AtomAtom, 32, uint32(len(states)), uint32Bytes(states)).Check()
 		}
 	}
-
-	return nil
-}
-
-func internOverlayAtom(conn *xgb.Conn, name string) (xproto.Atom, error) {
-	reply, err := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
-	if err != nil {
-		return 0, err
-	}
-	return reply.Atom, nil
 }
 
 func uint32Bytes(values []uint32) []byte {
 	data := make([]byte, len(values)*4)
 	for i, value := range values {
-		binary.NativeEndian.PutUint32(data[i*4:], value)
+		binary.LittleEndian.PutUint32(data[i*4:], value)
 	}
 	return data
 }
@@ -455,7 +479,14 @@ func (o *linuxOverlay) updatePill(frame *linuxOverlayFrame) {
 }
 
 func (frame *linuxOverlayFrame) draw(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, alpha byte) {
+	frame.drawRegions(conn, window, gc, alpha, true)
+}
+
+func (frame *linuxOverlayFrame) drawRegions(conn *xgb.Conn, window xproto.Window, gc xproto.Gcontext, alpha byte, includePill bool) {
 	for _, img := range frame.images {
+		if img.pill && !includePill {
+			continue
+		}
 		tileWidth := min(img.width, frame.maxPixels)
 		tileHeight := frame.maxPixels / tileWidth
 		for y := 0; y < img.height; y += tileHeight {
@@ -520,10 +551,6 @@ func (o *linuxOverlay) paintLinuxEdgePixel(pix []byte, targetWidth, screenWidth,
 	setLinuxPixel(pix, targetWidth, localX, localY, uint8(r), uint8(g), uint8(b), uint8(math.Min(255, pixelAlpha*255)))
 }
 
-func (o *linuxOverlay) paintLinuxEdges(pix []byte, width, height int) {
-	o.paintLinuxEdgeRegion(pix, width, height, linuxImageRegion{width: width, height: height})
-}
-
 func (o *linuxOverlay) paintLinuxEdgeRegion(pix []byte, screenWidth, screenHeight int, region linuxImageRegion) {
 	for y := 0; y < region.height; y++ {
 		for x := 0; x < region.width; x++ {
@@ -567,65 +594,70 @@ func (o *linuxOverlay) paintLinuxStatusPill(pix []byte, width, height, x0, y0 in
 	linuxDrawPillBorder(pix, width, x0, y0, pillW, pillH, 18, o.baseR, o.baseG, o.baseB)
 
 	dotX, dotY := x0+14, y0+13
-	linuxDrawFilledCircle(pix, width, height, dotX+5, dotY+5, 5, o.baseR, o.baseG, o.baseB, 255)
+	linuxDrawFilledCircle(pix, width, dotX+5, dotY+5, 5, o.baseR, o.baseG, o.baseB, 255)
 
 	label := o.label
 	if strings.TrimSpace(label) == "" {
-		label = "Gemini is controlling your PC"
+		label = "AI is controlling your PC"
 	}
 	const maxTextX = pillW - 14
-	linuxDrawText(pix, width, height, x0+32, y0+11, maxTextX, 235, 241, 250, label)
+	linuxDrawText(pix, width, x0+32, y0+11, maxTextX, 235, 241, 250, label)
 }
 
 func linuxPillInsideRoundRect(x, y, w, h, radius int) bool {
-	if x < radius && y < radius {
-		dx, dy := radius-x, radius-y
-		return dx*dx+dy*dy <= radius*radius
+	if x < 0 || y < 0 || x >= w || y >= h {
+		return false
 	}
-	if x >= w-radius && y < radius {
-		dx, dy := x-(w-radius-1), radius-y
-		return dx*dx+dy*dy <= radius*radius
+	r := radius - 1
+	if r <= 0 {
+		return true
 	}
-	if x < radius && y >= h-radius {
-		dx, dy := radius-x, y-(h-radius-1)
-		return dx*dx+dy*dy <= radius*radius
+	if x < r && y < r {
+		dx, dy := r-x, r-y
+		return dx*dx+dy*dy <= r*r
 	}
-	if x >= w-radius && y >= h-radius {
-		dx, dy := x-(w-radius-1), y-(h-radius-1)
-		return dx*dx+dy*dy <= radius*radius
+	if x > w-1-r && y < r {
+		dx, dy := x-(w-1-r), r-y
+		return dx*dx+dy*dy <= r*r
+	}
+	if x < r && y > h-1-r {
+		dx, dy := r-x, y-(h-1-r)
+		return dx*dx+dy*dy <= r*r
+	}
+	if x > w-1-r && y > h-1-r {
+		dx, dy := x-(w-1-r), y-(h-1-r)
+		return dx*dx+dy*dy <= r*r
 	}
 	return true
 }
 
 func linuxDrawPillBorder(pix []byte, width, x0, y0, w, h, radius int, r, g, b uint8) {
-	for t := 0; t < 2; t++ {
-		for x := radius; x < w-radius; x++ {
-			linuxSetPixel(pix, width, x0+x, y0+t, r, g, b, 255)
-			linuxSetPixel(pix, width, x0+x, y0+h-1-t, r, g, b, 255)
-		}
-		for y := radius; y < h-radius; y++ {
-			linuxSetPixel(pix, width, x0+t, y0+y, r, g, b, 255)
-			linuxSetPixel(pix, width, x0+w-1-t, y0+y, r, g, b, 255)
+	const border = 2
+	innerW, innerH, innerR := w-2*border, h-2*border, max(0, radius-border)
+	for py := 0; py < h; py++ {
+		for px := 0; px < w; px++ {
+			if !linuxPillInsideRoundRect(px, py, w, h, radius) {
+				continue
+			}
+			if linuxPillInsideRoundRect(px-border, py-border, innerW, innerH, innerR) {
+				continue
+			}
+			setLinuxPixel(pix, width, x0+px, y0+py, r, g, b, 255)
 		}
 	}
 }
 
-func linuxDrawFilledCircle(pix []byte, width, height, cx, cy, radius int, r, g, b uint8, alpha byte) {
+func linuxDrawFilledCircle(pix []byte, width, cx, cy, radius int, r, g, b uint8, alpha byte) {
 	for dy := -radius; dy <= radius; dy++ {
 		for dx := -radius; dx <= radius; dx++ {
 			if dx*dx+dy*dy <= radius*radius {
-				linuxSetPixel(pix, width, cx+dx, cy+dy, r, g, b, alpha)
+				setLinuxPixel(pix, width, cx+dx, cy+dy, r, g, b, alpha)
 			}
 		}
 	}
-	_ = height
 }
 
-func linuxSetPixel(pix []byte, width, x, y int, r, g, b, alpha uint8) {
-	setLinuxPixel(pix, width, x, y, r, g, b, alpha)
-}
-
-func linuxDrawText(pix []byte, width, height, x, y, maxTextX int, r, g, b uint8, text string) {
+func linuxDrawText(pix []byte, width, x, y, maxTextX int, r, g, b uint8, text string) {
 	const glyphW, glyphH = 5, 7
 	cursor := x
 	for _, char := range text {
@@ -637,13 +669,13 @@ func linuxDrawText(pix []byte, width, height, x, y, maxTextX int, r, g, b uint8,
 			glyph, _ = linuxBitmapGlyph('?')
 		}
 		if cursor+glyphW > x+maxTextX-32 {
-			linuxDrawTextEllipsis(pix, width, height, cursor, y, r, g, b)
+			linuxDrawTextEllipsis(pix, width, cursor, y, r, g, b)
 			break
 		}
 		for gy := 0; gy < glyphH; gy++ {
 			for gx := 0; gx < glyphW; gx++ {
 				if glyph[gy]&(1<<uint(glyphW-1-gx)) != 0 {
-					linuxSetPixel(pix, width, cursor+gx, y+gy, r, g, b, 255)
+					setLinuxPixel(pix, width, cursor+gx, y+gy, r, g, b, 255)
 				}
 			}
 		}
@@ -651,11 +683,10 @@ func linuxDrawText(pix []byte, width, height, x, y, maxTextX int, r, g, b uint8,
 	}
 }
 
-func linuxDrawTextEllipsis(pix []byte, width, height, x, y int, r, g, b uint8) {
+func linuxDrawTextEllipsis(pix []byte, width, x, y int, r, g, b uint8) {
 	for gx := 0; gx < 9; gx += 3 {
-		linuxSetPixel(pix, width, x+gx, y+6, r, g, b, 255)
+		setLinuxPixel(pix, width, x+gx, y+6, r, g, b, 255)
 	}
-	_ = height
 }
 
 var linuxBitmapFont = map[rune][7]byte{
@@ -719,6 +750,20 @@ var linuxBitmapFont = map[rune][7]byte{
 	':':  {0, 0x0C, 0x0C, 0, 0x0C, 0x0C, 0},
 	'\'': {0x0C, 0x0C, 0x04, 0, 0, 0, 0},
 	'·':  {0, 0, 0, 0x04, 0, 0, 0},
+	'_':  {0, 0, 0, 0, 0, 0, 0x1F},
+	'|':  {0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04},
+	'(':  {0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02},
+	')':  {0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08},
+	'[':  {0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E},
+	']':  {0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E},
+	',':  {0, 0, 0, 0, 0x04, 0x04, 0x08},
+	'!':  {0x04, 0x04, 0x04, 0x04, 0x04, 0, 0x04},
+	'+':  {0, 0x04, 0x04, 0x1F, 0x04, 0x04, 0},
+	'=':  {0, 0, 0x1F, 0, 0x1F, 0, 0},
+	'@':  {0x0E, 0x11, 0x17, 0x15, 0x17, 0x10, 0x0E},
+	'#':  {0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A},
+	'*':  {0, 0x0A, 0x04, 0x1F, 0x04, 0x0A, 0},
+	'"':  {0x0A, 0x0A, 0x0A, 0, 0, 0, 0},
 }
 
 var linuxBitmapDigits = [10][7]byte{
@@ -804,18 +849,14 @@ func (o *linuxOverlay) linuxFallbackPixel(x, y, width, height int) (uint8, uint8
 		uint8(b*pixelAlpha + backdrop*(1-pixelAlpha))
 }
 
-func fallbackOverlayShapeRectangles(width, height, glow int) []xproto.Rectangle {
-	return linuxOverlayShapeRectangles(width, height, glow)
-}
-
 func parseLinuxHexColor(hexStr string) (uint8, uint8, uint8) {
 	s := strings.TrimPrefix(strings.TrimSpace(hexStr), "#")
 	if len(s) != 6 {
-		return 66, 133, 244
+		return 29, 107, 243
 	}
 	value, err := strconv.ParseUint(s, 16, 32)
 	if err != nil {
-		return 66, 133, 244
+		return 29, 107, 243
 	}
 	return uint8((value >> 16) & 0xff), uint8((value >> 8) & 0xff), uint8(value & 0xff)
 }

@@ -2,10 +2,6 @@ version: 2
 
 project_name: gemini-pc-mcp
 
-before:
-  hooks:
-    - go mod tidy
-
 builds:
   - id: gemini-pc-mcp
     main: ./cmd/gemini-pc-mcp
@@ -37,8 +33,3 @@ checksum:
 
 changelog:
   sort: asc
-  filters:
-    exclude:
-      - "^docs:"
-      - "^test:"
-      - "^chore:"

@@ -38,12 +38,17 @@ func (b *linuxBackend) ListWindows(ctx context.Context, filter string) ([]Window
 		activeWindow = xproto.Window(active[0])
 	}
 	filter = strings.ToLower(strings.TrimSpace(filter))
+	cookies := make([]x11WindowInfoCookies, len(windows))
+	for i, window := range windows {
+		cookies[i] = sendX11WindowInfoRequests(conn, screen.Root, window, atoms)
+	}
+	procNames := make(map[uint32]string)
 	result := make([]WindowInfo, 0, len(windows))
-	for _, window := range windows {
+	for i := range cookies {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		info, err := x11WindowInfo(conn, screen.Root, window, atoms, activeWindow)
+		info, err := readX11WindowInfoReplies(cookies[i], atoms, activeWindow, procNames)
 		if err != nil || info.Title == "" {
 			continue
 		}
@@ -131,6 +136,11 @@ func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest
 			req.Width > 65535 || req.Height > 65535 {
 			return nil, errors.New("window geometry is outside the X11 coordinate range")
 		}
+		if before.Maximized {
+			if err = sendWindowStateMessage(conn, screen.Root, window, atoms, 0); err != nil {
+				return nil, fmt.Errorf("clear maximized state before move_resize: %w", err)
+			}
+		}
 		err = sendWindowMessage(conn, screen.Root, window, atoms.netMoveResizeWindow,
 			[]uint32{1 | 0xF00 | 0x2000, uint32(int32(req.X)), uint32(int32(req.Y)), uint32(req.Width), uint32(req.Height)})
 	default:
@@ -139,7 +149,9 @@ func (b *linuxBackend) ManageWindow(ctx context.Context, req WindowManageRequest
 	if err != nil {
 		return nil, fmt.Errorf("manage X11 window: %w", err)
 	}
-	time.Sleep(50 * time.Millisecond)
+	if err := sleepContext(ctx, 50*time.Millisecond); err != nil {
+		return nil, err
+	}
 	active = x11WindowProperty32(conn, screen.Root, atoms.netActiveWindow, atoms.window)
 	activeWindow = 0
 	if len(active) > 0 {
@@ -181,9 +193,13 @@ func internWindowAtoms(conn *xgb.Conn) (x11WindowAtoms, error) {
 		"_NET_CLOSE_WINDOW", "_NET_MOVERESIZE_WINDOW",
 		"WM_NAME", "WM_CHANGE_STATE",
 	}
+	cookies := make([]xproto.InternAtomCookie, len(names))
+	for i, name := range names {
+		cookies[i] = xproto.InternAtom(conn, false, uint16(len(name)), name)
+	}
 	values := make([]xproto.Atom, len(names))
 	for i, name := range names {
-		reply, err := xproto.InternAtom(conn, false, uint16(len(name)), name).Reply()
+		reply, err := cookies[i].Reply()
 		if err != nil {
 			return x11WindowAtoms{}, fmt.Errorf("intern X11 atom %s: %w", name, err)
 		}
@@ -219,40 +235,90 @@ func x11ClientWindows(conn *xgb.Conn, root xproto.Window, atoms x11WindowAtoms) 
 	return tree.Children, nil
 }
 
-func x11WindowInfo(conn *xgb.Conn, root, window xproto.Window, atoms x11WindowAtoms, activeWindow xproto.Window) (WindowInfo, error) {
-	geometry, err := xproto.GetGeometry(conn, xproto.Drawable(window)).Reply()
-	if err != nil {
-		return WindowInfo{}, err
+type x11WindowInfoCookies struct {
+	window   xproto.Window
+	geometry xproto.GetGeometryCookie
+	origin   xproto.TranslateCoordinatesCookie
+	attrs    xproto.GetWindowAttributesCookie
+	netName  xproto.GetPropertyCookie
+	wmName   xproto.GetPropertyCookie
+	pid      xproto.GetPropertyCookie
+	state    xproto.GetPropertyCookie
+}
+
+func sendX11WindowInfoRequests(conn *xgb.Conn, root, window xproto.Window, atoms x11WindowAtoms) x11WindowInfoCookies {
+	return x11WindowInfoCookies{
+		window:   window,
+		geometry: xproto.GetGeometry(conn, xproto.Drawable(window)),
+		origin:   xproto.TranslateCoordinates(conn, window, root, 0, 0),
+		attrs:    xproto.GetWindowAttributes(conn, window),
+		netName:  xproto.GetProperty(conn, false, window, atoms.netWMName, atoms.utf8String, 0, 1024),
+		wmName:   xproto.GetProperty(conn, false, window, atoms.wmName, xproto.GetPropertyTypeAny, 0, 1024),
+		pid:      xproto.GetProperty(conn, false, window, atoms.netWMPID, xproto.AtomCardinal, 0, 4096),
+		state:    xproto.GetProperty(conn, false, window, atoms.netWMState, xproto.AtomAtom, 0, 4096),
 	}
-	origin, err := xproto.TranslateCoordinates(conn, window, root, 0, 0).Reply()
-	if err != nil {
-		return WindowInfo{}, err
+}
+
+func readX11WindowInfoReplies(c x11WindowInfoCookies, atoms x11WindowAtoms, activeWindow xproto.Window, procNames map[uint32]string) (WindowInfo, error) {
+	geometry, geomErr := c.geometry.Reply()
+	origin, originErr := c.origin.Reply()
+	attrs, attrsErr := c.attrs.Reply()
+	netNameReply, netNameErr := c.netName.Reply()
+	wmNameReply, wmNameErr := c.wmName.Reply()
+	pidReply, pidErr := c.pid.Reply()
+	stateReply, stateErr := c.state.Reply()
+
+	if geomErr != nil {
+		return WindowInfo{}, geomErr
 	}
-	attrs, err := xproto.GetWindowAttributes(conn, window).Reply()
-	if err != nil {
-		return WindowInfo{}, err
+	if originErr != nil {
+		return WindowInfo{}, originErr
 	}
-	title := x11WindowTitle(conn, window, atoms)
-	pidValues := x11WindowProperty32(conn, window, atoms.netWMPID, xproto.AtomCardinal)
+	if attrsErr != nil {
+		return WindowInfo{}, attrsErr
+	}
+
+	var title string
+	if netNameErr == nil && len(netNameReply.Value) > 0 {
+		title = strings.TrimSpace(strings.TrimRight(string(netNameReply.Value), "\x00"))
+	}
+	if title == "" && wmNameErr == nil && len(wmNameReply.Value) > 0 {
+		title = strings.TrimSpace(strings.TrimRight(string(wmNameReply.Value), "\x00"))
+	}
+
 	var pid uint32
-	if len(pidValues) > 0 {
-		pid = pidValues[0]
+	if pidErr == nil {
+		if pidValues := decodeX11Property32(pidReply); len(pidValues) > 0 {
+			pid = pidValues[0]
+		}
 	}
-	process := linuxProcessName(pid)
-	state := x11WindowProperty32(conn, window, atoms.netWMState, xproto.AtomAtom)
+	process := ""
+	if pid != 0 {
+		if cached, ok := procNames[pid]; ok {
+			process = cached
+		} else {
+			process = linuxProcessName(pid)
+			if procNames != nil {
+				procNames[pid] = process
+			}
+		}
+	}
+
 	minimized, maxVert, maxHorz := false, false, false
-	for _, value := range state {
-		switch xproto.Atom(value) {
-		case atoms.netWMStateHidden:
-			minimized = true
-		case atoms.netMaxVert:
-			maxVert = true
-		case atoms.netMaxHorz:
-			maxHorz = true
+	if stateErr == nil {
+		for _, value := range decodeX11Property32(stateReply) {
+			switch xproto.Atom(value) {
+			case atoms.netWMStateHidden:
+				minimized = true
+			case atoms.netMaxVert:
+				maxVert = true
+			case atoms.netMaxHorz:
+				maxHorz = true
+			}
 		}
 	}
 	return WindowInfo{
-		Handle:    uint64(window),
+		Handle:    uint64(c.window),
 		Title:     title,
 		Process:   process,
 		PID:       pid,
@@ -260,30 +326,32 @@ func x11WindowInfo(conn *xgb.Conn, root, window xproto.Window, atoms x11WindowAt
 		Y:         int(origin.DstY),
 		Width:     int(geometry.Width),
 		Height:    int(geometry.Height),
-		Active:    window == activeWindow,
+		Active:    c.window == activeWindow,
 		Minimized: minimized || attrs.MapState != xproto.MapStateViewable,
 		Maximized: maxVert && maxHorz,
 	}, nil
 }
 
-func x11WindowTitle(conn *xgb.Conn, window xproto.Window, atoms x11WindowAtoms) string {
-	if reply, err := xproto.GetProperty(conn, false, window, atoms.netWMName, atoms.utf8String, 0, 1024).Reply(); err == nil && len(reply.Value) > 0 {
-		return strings.TrimSpace(string(reply.Value))
-	}
-	if reply, err := xproto.GetProperty(conn, false, window, atoms.wmName, xproto.GetPropertyTypeAny, 0, 1024).Reply(); err == nil {
-		return strings.TrimSpace(strings.TrimRight(string(reply.Value), "\x00"))
-	}
-	return ""
+func x11WindowInfo(conn *xgb.Conn, root, window xproto.Window, atoms x11WindowAtoms, activeWindow xproto.Window) (WindowInfo, error) {
+	cookies := sendX11WindowInfoRequests(conn, root, window, atoms)
+	return readX11WindowInfoReplies(cookies, atoms, activeWindow, nil)
 }
 
 func x11WindowProperty32(conn *xgb.Conn, window xproto.Window, property, propertyType xproto.Atom) []uint32 {
 	reply, err := xproto.GetProperty(conn, false, window, property, propertyType, 0, 4096).Reply()
-	if err != nil || reply.Format != 32 || len(reply.Value) < 4 {
+	if err != nil {
+		return nil
+	}
+	return decodeX11Property32(reply)
+}
+
+func decodeX11Property32(reply *xproto.GetPropertyReply) []uint32 {
+	if reply == nil || reply.Format != 32 || len(reply.Value) < 4 {
 		return nil
 	}
 	values := make([]uint32, len(reply.Value)/4)
 	for i := range values {
-		values[i] = binary.NativeEndian.Uint32(reply.Value[i*4 : i*4+4])
+		values[i] = binary.LittleEndian.Uint32(reply.Value[i*4 : i*4+4])
 	}
 	return values
 }

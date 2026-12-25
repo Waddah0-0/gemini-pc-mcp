@@ -40,7 +40,7 @@ https://github.com/user-attachments/assets/87447992-0320-424f-8d01-abf7d97dbeda
 
 ## Example prompts
 
-For longer workflows, try Gemini Task mode if it’s available on your account.
+For longer workflows, try Gemini Task mode if it's available on your account.
 
 <p align="center">
   <img src="docs/assets/demo-gemini.png" width="760" alt="Gemini controlling Calculator, Chrome, and Notepad on Windows via gemini-pc-mcp" />
@@ -89,17 +89,17 @@ Recycle Bin, and lock my screen when you finish
 - **Permissions.** Start with `--profile readonly` for inspection. Read-only tools can still disclose sensitive data. Use `policy.disabled_tools` and path rules in [your configuration](config.example.yaml) to limit access. File deletes use the platform trash by default where supported.
 - **Approvals.** Keep confirmations enabled for destructive actions. Hidden instructions in untrusted files or websites could trigger commands if you grant persistent approval. Approving `batch` covers every step inside it. Prefer one-time approval. The separate `batch_read` tool rejects writes and shell commands.
 
-To stop remote work, pause access in the [local dashboard](http://127.0.0.1:8765/ui) or the Windows tray, or stop the server with `Ctrl+C`. Run `gemini-pc-mcp revoke` to revoke all paired clients and tokens. See the [threat model](docs/security.md).
+To stop remote work, press physical `Esc` on Windows to cancel active tool calls, pause access in the [local dashboard](http://127.0.0.1:8765/ui) or the Windows tray, or stop the server with `Ctrl+C`. Run `gemini-pc-mcp revoke` to revoke all paired clients and tokens. See the [threat model](docs/security.md).
 
 ## How to use it (Gemini web and mobile)
 
 ### 1. Download or build
 
-**Windows 10 or 11.** Download and extract the x64 (`amd64`) or ARM64 ZIP from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases). Run it in your signed-in desktop session. The commands below assume the executable is in `bin`. If you’re already in the extracted folder, use `.\gemini-pc-mcp.exe` instead.
+**Windows 10 or 11.** Download and extract the x64 (`amd64`) or ARM64 ZIP from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases). Run it in your signed-in desktop session. The commands below assume the executable is in `bin`. If you're already in the extracted folder, use `.\gemini-pc-mcp.exe` instead.
 
-**Linux/X11.** Build from source for desktop control. The v0.2.3 Linux archives predate the X11 backend. Wayland desktop control and the Linux tray are unsupported.
+**Linux/X11.** Download and extract the Linux x64 (`amd64`) or ARM64 `.tar.gz` archive from [Releases](https://github.com/Waddah0-0/gemini-pc-mcp/releases) (v0.3.0+), or build from source. Wayland desktop control and the Linux tray are unsupported.
 
-To build either version, install Git and Go 1.27+.
+To build either version from source, install Git and Go 1.27+.
 
 **Windows (PowerShell)**
 
@@ -118,16 +118,16 @@ CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/gemini-pc-mcp ./cmd/gemini-pc-mcp
 ./bin/gemini-pc-mcp doctor
 ```
 
-Run the Linux binary from the logged-in X11 session. You need **XTEST** for keyboard and mouse input, an EWMH-compatible window manager for window actions, and `xclip` for clipboard access and typing.
+Run the Linux binary from the logged-in X11 session. You need **XTEST** for keyboard and mouse input, an EWMH-compatible window manager for window actions, and `xclip` for clipboard access and non-ASCII text input (ASCII typing uses XTEST directly).
 
 <details>
 <summary>Accessibility, optional desktop tools and screenshots</summary>
 
-- **Linux accessibility.** Install `at-spi2-core` and your toolkit’s accessibility bridge. Apps must expose their accessibility tree. Chromium may need `--force-renderer-accessibility`.
+- **Linux accessibility.** Install `at-spi2-core` and your toolkit's accessibility bridge. Apps must expose their accessibility tree. Chromium may need `--force-renderer-accessibility`.
 - **Linux integrations.** Install `notify-send` for notifications, `playerctl` for playback, `wpctl` for volume and `brightnessctl` for brightness as needed.
-- **Activity overlay.** Windows can hide the border from captures with `ui.hide_overlay_in_capture: true`. X11 captures may include the border. Without a compositor or 32-bit ARGB visual, the X11 overlay uses a solid border.
-- **Capture size.** The Windows source build limits a capture to 67,108,864 source pixels before resizing. For a larger virtual desktop, capture one monitor or region at a time.
-- **Optional OCR.** On a source build, set `ocr: true` on `screen_capture` to include locally recognized text. Install Tesseract and English data (`sudo apt install tesseract-ocr tesseract-ocr-eng` on Debian/Ubuntu or `tesseract.exe` on the Windows `PATH`). If OCR fails, the screenshot is still returned along with `ocr_error`.
+- **Activity overlay.** Windows can hide the border from captures with `ui.hide_overlay_in_capture: true` and supports pressing physical `Esc` to cancel active tool calls. X11 captures may include the border. Without a compositor or 32-bit ARGB visual, the X11 overlay uses a solid border.
+- **Capture size.** Windows limits a capture to 67,108,864 source pixels before resizing; Linux/X11 limits it to 16,777,216 source pixels. For a larger virtual desktop, capture one monitor or region at a time.
+- **Optional OCR.** Set `ocr: true` on `screen_capture` to include locally recognized text. Install Tesseract and English data (`sudo apt install tesseract-ocr tesseract-ocr-eng` on Debian/Ubuntu or `tesseract.exe` on the Windows `PATH`). If OCR fails, the screenshot is still returned along with `ocr_error`.
 
 </details>
 
@@ -153,9 +153,9 @@ Copy the public URL ending in `/mcp` from the terminal. Keep the PIN private. Th
 
 ### 3. Pair it in Gemini
 
-1. Open [Gemini on the web](https://gemini.google.com) and go to **Settings → Connected Apps → Custom apps**. If needed, look under **Personal Intelligence**. Check [Google’s eligibility and setup guide](https://support.google.com/gemini/answer/17209137) if the option is missing.
+1. Open [Gemini on the web](https://gemini.google.com) and go to **Settings -> Connected Apps -> Custom apps**. If needed, look under **Personal Intelligence**. Check [Google's eligibility and setup guide](https://support.google.com/gemini/answer/17209137) if the option is missing.
 2. Add the public MCP URL and select **Next**.
-3. Review the connection request on your PC’s authorization page, enter your six-digit PIN and select **Approve Access**.
+3. Review the connection request on your PC's authorization page, enter your six-digit PIN and select **Approve Access**.
 4. Select **Connect**. On the web or in the Gemini mobile app, type `@`, select **PC Control** and try `List my open windows`.
 
 Pairing persists across restarts while the public URL and credentials remain valid. The PC, desktop session, server and tunnel must be running for remote control. See [troubleshooting](docs/gemini-app-setup.md#common-issues).
@@ -190,7 +190,7 @@ For Linux, use the Linux executable path and start the client in your X11 deskto
 | Automation | `batch_read`, `batch` | Run multiple read-only calls (`batch_read`) or mixed/write calls (`batch`) in one request, cutting model roundtrips, quota use, and latency |
 | Windows & Apps | `window_list`, `window_manage`, `app_launch` | List visible windows, focus/resize/minimize/maximize/close windows, and launch apps, files, or URLs |
 | Shell & Processes | `shell_exec`, `shell_session_start`, `shell_session_send`, `shell_session_close`, `process_list`, `process_kill` | Host shell commands, persistent interactive terminal sessions, and process listing/termination |
-| Files | `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`, `fs_manage` | Line-range text reads, native image viewing (`.png`/`.jpg`/`.webp`), atomic writes, exact edits, directory trees, glob/regex search, and platform trash where supported |
+| Files | `fs_read`, `fs_write`, `fs_edit`, `fs_list`, `fs_search`, `fs_manage` | Line-range text reads, native image viewing (`.png`/`.jpg`/`.webp`/`.gif`), atomic writes, exact edits, directory trees, glob/regex search, and platform trash where supported |
 | System & Desktop | `system_info`, `clipboard_get`, `clipboard_set`, `notify`, `media_control`, `system_power` | CPU/RAM/disk/IP info, clipboard, desktop notifications, volume/media control, screen lock, sleep, and brightness where supported |
 
 Read-only MCP resources: `host://system/summary`, `host://windows/open`, `host://clipboard/text`.

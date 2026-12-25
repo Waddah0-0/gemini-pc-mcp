@@ -1,12 +1,13 @@
 # gemini-pc-mcp configuration
-# Copy to %LOCALAPPDATA%\gemini-pc-mcp\config.yaml (or pass --config path/to/config.yaml)
+# Copy to %LOCALAPPDATA%\gemini-pc-mcp\config.yaml on Windows
+# or ~/.config/gemini-pc-mcp/config.yaml on Linux (or pass --config path/to/config.yaml)
 
 server:
   # Local bind address. Always keep on loopback (127.0.0.1) and expose via an HTTPS tunnel.
   host: "127.0.0.1"
   port: 8765
   # Optional fixed public HTTPS URL (e.g., from a permanent Cloudflare Tunnel or reverse proxy).
-  # Leave empty when using --tunnel ngrok or --tunnel cloudflared (auto-detected).
+  # Leave empty when using --tunnel tailscale, --tunnel ngrok, or --tunnel cloudflared (auto-detected).
   public_url: ""
 
 tunnel:
@@ -44,7 +45,7 @@ policy:
   # Optional path restrictions (empty = unrestricted in "full" profile)
   allowed_paths: []
   denied_paths: []
-  # Audit log path (empty = default %LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl)
+  # Audit log path (empty = default %LOCALAPPDATA%\gemini-pc-mcp\audit.jsonl on Windows or ~/.config/gemini-pc-mcp/audit.jsonl on Linux)
   audit_log_path: ""
 
 ui:

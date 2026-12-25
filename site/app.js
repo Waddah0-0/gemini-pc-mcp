@@ -2,13 +2,16 @@
   "use strict";
 
   var REPO = "Waddah0-0/gemini-pc-mcp";
-  var CACHE_KEY = "gemini-pc-mcp-gh-cache-v2";
+  var DOWNLOAD_PREFIX = "https://github.com/" + REPO + "/releases/download/";
+  var CACHE_KEY = "gemini-pc-mcp-gh-cache-v3";
   var CACHE_TTL_MS = 10 * 60 * 1000;
   var THEME_KEY = "gemini-pc-mcp-theme";
 
-  var FALLBACK_TAG = "v0.2.3";
-  var FALLBACK_WIN_AMD64 = "https://github.com/" + REPO + "/releases/download/v0.2.3/gemini-pc-mcp_0.2.3_windows_amd64.zip";
-  var FALLBACK_WIN_ARM64 = "https://github.com/" + REPO + "/releases/download/v0.2.3/gemini-pc-mcp_0.2.3_windows_arm64.zip";
+  var FALLBACK_TAG = "v0.3.3";
+  var FALLBACK_WIN_AMD64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_windows_amd64.zip";
+  var FALLBACK_WIN_ARM64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_windows_arm64.zip";
+  var FALLBACK_LINUX_AMD64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_linux_amd64.tar.gz";
+  var FALLBACK_LINUX_ARM64 = DOWNLOAD_PREFIX + "v0.3.3/gemini-pc-mcp_0.3.3_linux_arm64.tar.gz";
 
   const clone = "git clone https://github.com/" + REPO + ".git\ncd gemini-pc-mcp\n";
   function stdioConfig(command) {
@@ -77,7 +80,7 @@
   });
   window.matchMedia("(max-width: 1000px)").addEventListener("change", () => showMenu(false));
   document.addEventListener("click", function (event) {
-    if (!menuBtn.contains(event.target)) showMenu(false);
+    if (mobileMenu.classList.contains("is-open") && !menuBtn.contains(event.target)) showMenu(false);
   });
   document.addEventListener("keydown", function (event) {
     if (event.key === "Escape" && mobileMenu.classList.contains("is-open")) {
@@ -89,7 +92,7 @@
   /* ---------- Platform-specific setup and copy ---------- */
   let os = "windows";
   let activeCmdKey = "tailscale";
-  let linuxAvailable = false;
+  let linuxAvailable = true;
 
   function defaultSetup(platform) {
     return platform === "linux" && !linuxAvailable ? "build" : "tailscale";
@@ -354,13 +357,16 @@
     count.parentElement.setAttribute("aria-label", "GitHub, " + stars + (stars === 1 ? " star" : " stars"));
   }
 
-  // Early releases shipped Linux archives with stub desktop tools. Check
-  // ancestry instead of assuming every larger version contains the X11 PR.
-  const X11_COMMIT = "1949878377d00f661d3d8cce6fe438c150611a02";
+  function safeReleaseURL(url, fallback) {
+    if (typeof url === "string" && url.startsWith(DOWNLOAD_PREFIX)) return url;
+    return fallback || "";
+  }
 
   function showLinuxDownloads(data) {
-    linuxAvailable = Boolean(data.linuxAmd64 || data.linuxArm64);
-    for (const [arch, url] of [["amd64", data.linuxAmd64], ["arm64", data.linuxArm64]]) {
+    const linuxAmd64 = safeReleaseURL(data.linuxAmd64, FALLBACK_LINUX_AMD64);
+    const linuxArm64 = safeReleaseURL(data.linuxArm64, FALLBACK_LINUX_ARM64);
+    linuxAvailable = Boolean(linuxAmd64 || linuxArm64);
+    for (const [arch, url] of [["amd64", linuxAmd64], ["arm64", linuxArm64]]) {
       document.querySelectorAll("[data-download-linux-" + arch + "]").forEach(link => {
         link.hidden = !url;
         if (url) link.href = url;
@@ -375,35 +381,27 @@
 
   function showRelease(data) {
     showLinuxDownloads(data);
-    document.querySelector("[data-version-label]").textContent = data.tag || FALLBACK_TAG;
+    document.querySelector("[data-version-label]").textContent = typeof data.tag === "string" && data.tag ? data.tag : FALLBACK_TAG;
     document.querySelectorAll("[data-download-win-amd64]").forEach(el => {
-      el.href = data.winAmd64 || FALLBACK_WIN_AMD64;
+      el.href = safeReleaseURL(data.winAmd64, FALLBACK_WIN_AMD64);
     });
     document.querySelectorAll("[data-download-win-arm64]").forEach(el => {
-      el.href = data.winArm64 || FALLBACK_WIN_ARM64;
+      el.href = safeReleaseURL(data.winArm64, FALLBACK_WIN_ARM64);
     });
   }
 
-  async function readRelease(release, signal, previous) {
+  async function readRelease(release) {
     if (!release?.tag_name || !Array.isArray(release.assets)) return null;
-    const data = {tag: release.tag_name};
-    const linux = {};
+    const data = {tag: String(release.tag_name)};
     for (const asset of release.assets) {
       if (!asset?.name || !asset.browser_download_url || (asset.state && asset.state !== "uploaded")) continue;
-      if (asset.name.endsWith("_linux_amd64.tar.gz")) linux.linuxAmd64 = asset.browser_download_url;
-      if (asset.name.endsWith("_linux_arm64.tar.gz")) linux.linuxArm64 = asset.browser_download_url;
-      if (asset.name.endsWith("windows_amd64.zip")) data.winAmd64 = asset.browser_download_url;
-      if (asset.name.endsWith("windows_arm64.zip")) data.winArm64 = asset.browser_download_url;
+      const url = safeReleaseURL(asset.browser_download_url);
+      if (!url) continue;
+      if (asset.name.endsWith("_linux_amd64.tar.gz")) data.linuxAmd64 = url;
+      if (asset.name.endsWith("_linux_arm64.tar.gz")) data.linuxArm64 = url;
+      if (asset.name.endsWith("windows_amd64.zip")) data.winAmd64 = url;
+      if (asset.name.endsWith("windows_arm64.zip")) data.winArm64 = url;
     }
-    if (data.tag === "v0.2.3" || !(linux.linuxAmd64 || linux.linuxArm64)) return data;
-
-    // Don't hold up the Windows links while GitHub verifies the Linux tag.
-    if (previous?.tag !== data.tag) showRelease(data);
-    const comparison = await fetch("https://api.github.com/repos/" + REPO +
-      "/compare/" + X11_COMMIT + "..." + encodeURIComponent(data.tag) + "?per_page=1", {signal});
-    if (!comparison.ok) return null;
-    const {status} = await comparison.json();
-    if (status === "ahead" || status === "identical") Object.assign(data, linux);
     return data;
   }
 
@@ -414,13 +412,6 @@
     let cached;
     try {
       cached = JSON.parse(localStorage.getItem(key));
-      if (!cached) {
-        // Reuse existing visitors' combined cache until the first refresh.
-        const legacy = JSON.parse(localStorage.getItem(CACHE_KEY));
-        if (legacy?.data) {
-          cached = {ts: legacy.ts, data: name === "stars" ? legacy.data.stars : legacy.data};
-        }
-      }
     } catch {
       // Storage may be unavailable or contain invalid JSON.
     }
@@ -438,7 +429,7 @@
         signal: controller.signal
       });
       if (!response.ok) return;
-      const data = await parse(await response.json(), controller.signal, cached?.data);
+      const data = await parse(await response.json());
       if (data == null) return;
       render(data);
       localStorage.setItem(key, JSON.stringify({ts: Date.now(), data}));

@@ -98,7 +98,7 @@ h1 em {white-space:nowrap;font-weight:493;font-variation-settings:"wdth" 107,"op
 @keyframes wrap {0%,100% {opacity:.74} 40%,56% {opacity:0}}
 .film:not([data-position="0"]):hover {opacity:.94}
 /* At rest the outer edge is 89% + 74% / 2 from the reel center.
-   Shift the cropped portion toward each recording’s point of interest. */
+   Shift the cropped portion toward each recording's point of interest. */
 .film {--crop:max(0px, (126% - 50vw) / .74);--subject:23%}
 .film:first-child {--subject:12%}
 .film:nth-child(2) {--subject:29%}
@@ -202,7 +202,6 @@ details[open]>summary::before {content:"−"}
 .cmd-copy:hover {background:#455587;color:white}
 .cmd-body :focus-visible {outline-color:white}
 pre {white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.7;margin:0;max-width:100%}
-.prompt-sig {color:#adbeff}
 .tools-grid {max-height:min(480px,65vh);overflow:auto;margin-top:16px}
 .tool-item,.tool-item-top {display:grid;gap:14px;grid-template-columns:320px 1fr;align-items:baseline;font-size:15px}
 .tool-item {padding:12px}

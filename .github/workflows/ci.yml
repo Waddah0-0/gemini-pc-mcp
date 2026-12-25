@@ -6,39 +6,57 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-          check-latest: true
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test -v ./...
+        run: go test -v -count=1 ./...
       - name: Build Windows binary
+        env:
+          CGO_ENABLED: "0"
         run: go build -ldflags="-s -w" -o bin\gemini-pc-mcp.exe .\cmd\gemini-pc-mcp
 
   build-cross-platform:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
-          check-latest: true
-      - name: Vet Linux build
-        run: go vet ./...
-      - name: Test auth and policy on Linux
-        run: go test -v ./internal/auth ./internal/policy
-      - name: Cross-compile check (linux/darwin/windows)
+      - name: Verify go.mod tidiness
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - name: Vet Linux and macOS builds
+        run: |
+          go vet ./...
+          CGO_ENABLED=0 GOOS=darwin go vet ./...
+      - name: Test all packages on Linux with race detector and Xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xclip dbus
+          xvfb-run -a -s "-screen 0 1280x720x24" dbus-run-session -- env GEMINI_PC_MCP_TEST_XVFB=1 go test -race -v -count=1 ./...
+      - name: Cross-compile check (all release targets)
         env:
           CGO_ENABLED: "0"
         run: |
-          GOOS=windows GOARCH=amd64 go build ./cmd/gemini-pc-mcp
-          GOOS=windows GOARCH=arm64 go build ./cmd/gemini-pc-mcp
-          GOOS=linux GOARCH=amd64 go build ./cmd/gemini-pc-mcp
-          GOOS=darwin GOARCH=arm64 go build ./cmd/gemini-pc-mcp
+          GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/gemini-pc-mcp
+          GOOS=windows GOARCH=arm64 go build -o /dev/null ./cmd/gemini-pc-mcp
+          GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/gemini-pc-mcp
+          GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/gemini-pc-mcp
+          GOOS=darwin GOARCH=amd64 go build -o /dev/null ./cmd/gemini-pc-mcp
+          GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/gemini-pc-mcp

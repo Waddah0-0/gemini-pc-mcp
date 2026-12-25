@@ -13,12 +13,20 @@ The Gemini web and mobile apps require a public `https://` endpoint for custom M
 
 ## Tailscale Funnel (recommended)
 
-1. Install Tailscale: `winget install Tailscale.Tailscale` (or download from `https://tailscale.com/download/windows`).
-2. Sign in from the Tailscale taskbar icon.
+1. Install Tailscale:
+   - Windows: `winget install Tailscale.Tailscale` (or download from `https://tailscale.com/download/windows`).
+   - Linux: install via your package manager or `https://tailscale.com/download/linux`.
+2. Sign in to Tailscale.
 3. Run:
 
 ```powershell
+# Windows
 .\bin\gemini-pc-mcp.exe start --tunnel tailscale
+```
+
+```sh
+# Linux/X11
+./bin/gemini-pc-mcp start --tunnel tailscale
 ```
 
 The first run prints a one-time Tailscale admin link if Funnel is not yet enabled on your tailnet. After enabling it, your PC keeps the same `https://<hostname>.<tailnet>.ts.net/mcp` URL across restarts and reboots.
@@ -58,4 +66,4 @@ If you already expose `127.0.0.1:8765` through Caddy, Nginx, or an SSH tunnel, p
 .\bin\gemini-pc-mcp.exe start --public-url https://your-public-host.example
 ```
 
-`gemini-pc-mcp` uses `--public-url` for its OAuth issuer URL, RFC 9728 metadata, and its strict `Host` header allowlist on `/mcp`.
+`gemini-pc-mcp` uses `--public-url` for its OAuth issuer URL, RFC 9728 metadata, and its strict `Host` header allowlist on `/mcp`, `/oauth/*`, and `/.well-known/*`.

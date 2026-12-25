@@ -20,7 +20,7 @@ func TestParseLinuxHexColor(t *testing.T) {
 		t.Fatalf("parseLinuxHexColor() = (%d,%d,%d)", r, g, b)
 	}
 	r, g, b = parseLinuxHexColor("invalid")
-	if r != 66 || g != 133 || b != 244 {
+	if r != 29 || g != 107 || b != 243 {
 		t.Fatalf("invalid color fallback = (%d,%d,%d)", r, g, b)
 	}
 }
@@ -28,7 +28,7 @@ func TestParseLinuxHexColor(t *testing.T) {
 func TestLinuxOverlayQuadraticEdgeCoverage(t *testing.T) {
 	o := &linuxOverlay{thickness: linuxGlowFadePixels, baseR: 66, baseG: 133, baseB: 244, accentR: 139, accentG: 92, accentB: 246}
 	pix := make([]byte, 100*100*4)
-	o.paintLinuxEdges(pix, 100, 100)
+	o.paintLinuxEdgeRegion(pix, 100, 100, linuxImageRegion{width: 100, height: 100})
 
 	topCenter := 50
 	if pix[(topCenter*4)+3] == 0 {
@@ -98,13 +98,9 @@ func TestLinuxOverlayShapeEdgesAndPill(t *testing.T) {
 		t.Fatalf("pill rectangle = %+v, want x=790 y=14 w=340 h=36", pill)
 	}
 
-	fallback := fallbackOverlayShapeRectangles(1920, 1080, linuxGlowFadePixels)
-	if len(fallback) != 5 {
-		t.Fatalf("fallback shape rectangles = %d, want 5", len(fallback))
-	}
-	for _, rectangle := range fallback {
+	for _, rectangle := range rectangles {
 		if rectangle.Width == 0 || rectangle.Height == 0 {
-			t.Fatalf("fallback contains empty rectangle: %+v", rectangle)
+			t.Fatalf("shape contains empty rectangle: %+v", rectangle)
 		}
 	}
 }
@@ -128,7 +124,7 @@ func TestLinuxOverlayScratchUsesOnlyDirtyRegions(t *testing.T) {
 func TestLinuxOverlayUsesConfiguredThicknessAndColorEncoding(t *testing.T) {
 	o := &linuxOverlay{thickness: 12, baseR: 66, baseG: 133, baseB: 244, accentR: 139, accentG: 92, accentB: 246}
 	pix := make([]byte, 40*40*4)
-	o.paintLinuxEdges(pix, 40, 40)
+	o.paintLinuxEdgeRegion(pix, 40, 40, linuxImageRegion{width: 40, height: 40})
 	if got := pix[(11*40+20)*4+3]; got == 0 {
 		t.Fatal("configured 12-pixel edge thickness was not used")
 	}
@@ -145,10 +141,27 @@ func TestLinuxOverlayUsesConfiguredThicknessAndColorEncoding(t *testing.T) {
 }
 
 func TestLinuxBitmapGlyphsIncludeCommonLabelCharacters(t *testing.T) {
-	for _, char := range []rune("FJKQXZjkqxz.:'·") {
+	for _, char := range []rune(`FJKQXZjkqxz.:'·_|()[],!+=@#*"`) {
 		if glyph, ok := linuxBitmapGlyph(char); !ok || glyph == [7]byte{} {
 			t.Errorf("linuxBitmapGlyph(%q) = %v, %t; want a defined glyph", char, glyph, ok)
 		}
+	}
+}
+
+func TestLinuxDrawPillBorderDrawsRoundedCaps(t *testing.T) {
+	const w, h = linuxPillWidth, linuxPillHeight
+	pix := make([]byte, w*h*4)
+	linuxDrawPillBorder(pix, w, 0, 0, w, h, 18, 29, 107, 243)
+	// Verify top edge, bottom edge, left cap midpoint, right cap midpoint, and empty center.
+	for _, pt := range [][2]int{{w / 2, 0}, {w / 2, h - 1}, {0, h / 2}, {w - 1, h / 2}} {
+		idx := (pt[1]*w + pt[0]) * 4
+		if pix[idx+3] != 255 {
+			t.Fatalf("pill border pixel %v has alpha %d, want 255", pt, pix[idx+3])
+		}
+	}
+	centerIdx := ((h/2)*w + w/2) * 4
+	if pix[centerIdx+3] != 0 {
+		t.Fatalf("pill border filled interior pixel with alpha %d", pix[centerIdx+3])
 	}
 }
 

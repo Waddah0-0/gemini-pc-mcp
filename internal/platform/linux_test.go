@@ -6,15 +6,25 @@ import (
 	"bytes"
 	"context"
 	"image/jpeg"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/jezek/xgb"
 	"github.com/jezek/xgb/xproto"
 	"github.com/jezek/xgb/xtest"
 )
+
+func testX11Keycode(conn *xgb.Conn, keysym xproto.Keysym) (byte, bool, error) {
+	mapping, err := readX11KeyboardMapping(conn)
+	if err != nil {
+		return 0, false, err
+	}
+	return mapping.keycode(keysym)
+}
 
 func TestParseLinuxProcStat(t *testing.T) {
 	fields := []string{"S", "7"}
@@ -222,7 +232,7 @@ func TestX11DisplayEnumerationWhenRequested(t *testing.T) {
 	if err := xtest.Init(conn); err != nil {
 		t.Fatalf("initialize XTEST: %v", err)
 	}
-	if _, _, err := x11Keycode(conn, 'a'); err != nil {
+	if _, _, err := testX11Keycode(conn, 'a'); err != nil {
 		t.Fatalf("lookup keyboard mapping: %v", err)
 	}
 
@@ -260,7 +270,7 @@ func TestLinuxTypingXvfb(t *testing.T) {
 	if err := b.typeASCIIText(ctx, "\r\n\rX\n"); err != nil {
 		t.Fatal(err)
 	}
-	enter, _, err := x11Keycode(conn, 0xff0d)
+	enter, _, err := testX11Keycode(conn, 0xff0d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,5 +302,155 @@ func TestLinuxTypingXvfb(t *testing.T) {
 		if got, err := b.ClipboardGet(ctx); err != nil || got != "こんにちは" {
 			t.Fatalf("clipboard after %q = %q, %v", text, got, err)
 		}
+	}
+}
+
+func TestKillProcessRejectsUnsafePIDs(t *testing.T) {
+	b := New()
+	unsafe := []uint32{
+		0,
+		1,
+		uint32(os.Getpid()),
+		uint32(math.MaxInt32) + 1,
+		^uint32(0),
+	}
+	for _, pid := range unsafe {
+		if err := b.KillProcess(context.Background(), pid, true); err == nil {
+			t.Errorf("KillProcess(%d) succeeded, want rejection", pid)
+		}
+	}
+}
+
+func TestLinuxLaunchCommandSecurityAndXdgOpen(t *testing.T) {
+	tmp := t.TempDir()
+	docPath := filepath.Join(tmp, "readme.txt")
+	if err := os.WriteFile(docPath, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dashDoc := filepath.Join(tmp, "-leading.txt")
+	if err := os.WriteFile(dashDoc, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Bare command name must not be hijacked by a file of the same name in CWD.
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(cwd) })
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmp, "firefox"), []byte("#!/bin/sh\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name, argv, err := linuxLaunchCommand("firefox", "--new-window", "")
+	if err != nil {
+		t.Fatalf("linuxLaunchCommand bare name: %v", err)
+	}
+	if name != "firefox" || !reflect.DeepEqual(argv, []string{"--new-window"}) {
+		t.Fatalf("got (%q, %#v), want bare PATH command", name, argv)
+	}
+
+	// URLs must invoke xdg-open without broken "--" and reject args.
+	name, argv, err = linuxLaunchCommand("https://example.com", "", "")
+	if err != nil || name != "xdg-open" || !reflect.DeepEqual(argv, []string{"https://example.com"}) {
+		t.Fatalf("https launch = (%q, %#v, %v)", name, argv, err)
+	}
+	name, argv, err = linuxLaunchCommand("mailto:user@example.com", "", "")
+	if err != nil || name != "xdg-open" || !reflect.DeepEqual(argv, []string{"mailto:user@example.com"}) {
+		t.Fatalf("mailto launch = (%q, %#v, %v)", name, argv, err)
+	}
+	if _, _, err := linuxLaunchCommand("https://example.com", "--extra", ""); err == nil {
+		t.Fatal("expected error when passing args with URL")
+	}
+	for _, badURI := range []string{"ssh://evil.example", "smb://host/share", "javascript://alert(1)", "javascript:alert(1)", "data:text/html,hi", "file://evil.example/etc/passwd"} {
+		if _, _, err := linuxLaunchCommand(badURI, "", ""); err == nil {
+			t.Errorf("expected rejection of unsafe URI %q", badURI)
+		}
+	}
+
+	// Documents/dirs use xdg-open without "--" and reject args.
+	name, argv, err = linuxLaunchCommand(docPath, "", "")
+	if err != nil || name != "xdg-open" || !reflect.DeepEqual(argv, []string{docPath}) {
+		t.Fatalf("document launch = (%q, %#v, %v)", name, argv, err)
+	}
+	if _, _, err := linuxLaunchCommand(docPath, "--flag", ""); err == nil {
+		t.Fatal("expected error when passing args with document")
+	}
+	if _, _, err := linuxLaunchCommand("-flag", "", ""); err == nil {
+		t.Fatal("expected rejection of leading-dash bare command")
+	}
+}
+
+func TestRecyclePathRejectsSymlinkedTrashDirs(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_DATA_HOME", filepath.Join(home, ".local", "share"))
+	trashFiles := filepath.Join(home, ".local", "share", "Trash", "files")
+	if err := os.MkdirAll(filepath.Dir(trashFiles), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, trashFiles); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(home, "victim.txt")
+	if err := os.WriteFile(source, []byte("data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := New().RecyclePath(context.Background(), source); err == nil {
+		t.Fatal("RecyclePath accepted symlinked Trash/files directory")
+	}
+}
+
+func TestLookupASCIIKeycodeSupportsAltGr(t *testing.T) {
+	mapping := x11KeyboardMapping{
+		minKeycode: 8,
+		perKeycode: 4,
+		keysyms: []xproto.Keysym{
+			'q', 'Q', '@', '~',
+		},
+	}
+	kc, shift, altGr, ok := mapping.lookupASCIIKeycode('@')
+	if !ok || kc != 8 || shift || !altGr {
+		t.Fatalf("AltGr level-2 lookup = (%d, %t, %t, %t), want (8, false, true, true)", kc, shift, altGr, ok)
+	}
+	kc, shift, altGr, ok = mapping.lookupASCIIKeycode('~')
+	if !ok || kc != 8 || !shift || !altGr {
+		t.Fatalf("AltGr level-3 lookup = (%d, %t, %t, %t), want (8, true, true, true)", kc, shift, altGr, ok)
+	}
+}
+
+func TestDecodeX11PixelsFastAndGenericPaths(t *testing.T) {
+	// 2x1 BGRX LSBFirst fast path
+	srcBGRX := []byte{0x99, 0x66, 0x33, 0x00, 0x10, 0x20, 0x30, 0xff}
+	dst := make([]byte, 8)
+	decodeX11Pixels(dst, srcBGRX, 2, 1, 8, 4, true, 0x00ff0000, 0x0000ff00, 0x000000ff)
+	want := []byte{0x33, 0x66, 0x99, 0xff, 0x30, 0x20, 0x10, 0xff}
+	if !bytes.Equal(dst, want) {
+		t.Fatalf("BGRX fast path = %v, want %v", dst, want)
+	}
+
+	// 1x1 16-bit RGB565 generic path (pure red = 0xF800 -> LSB {0x00, 0xF8})
+	src565 := []byte{0x00, 0xf8}
+	dst565 := make([]byte, 4)
+	decodeX11Pixels(dst565, src565, 1, 1, 2, 2, true, 0xf800, 0x07e0, 0x001f)
+	if !bytes.Equal(dst565, []byte{0xff, 0x00, 0x00, 0xff}) {
+		t.Fatalf("RGB565 generic path = %v, want [255 0 0 255]", dst565)
+	}
+}
+
+func BenchmarkDecodeX11Image(b *testing.B) {
+	const width, height = 1920, 1080
+	src := make([]byte, width*height*4)
+	dst := make([]byte, width*height*4)
+	for i := 0; i < len(src); i += 4 {
+		src[i], src[i+1], src[i+2] = 0x99, 0x66, 0x33
+	}
+	b.SetBytes(int64(len(src)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		decodeX11Pixels(dst, src, width, height, width*4, 4, true, 0x00ff0000, 0x0000ff00, 0x000000ff)
 	}
 }
