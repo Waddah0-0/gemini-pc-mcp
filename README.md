@@ -14,6 +14,7 @@
 [![Releases](https://img.shields.io/github/v/release/Waddah0-0/gemini-pc-mcp?color=2563eb)](https://github.com/Waddah0-0/gemini-pc-mcp/releases)
 [![Platforms: Windows and Linux/X11](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%2FX11-0078D4)](#platform-status--contributing)
 [![Gemini PC MCP on Glama](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp)
+[![M8ven Score](https://m8ven.ai/badge/mcp/waddah0-0/gemini-pc-mcp)](https://m8ven.ai/mcp/waddah0-0/gemini-pc-mcp?s=readme)
 
 </div>
 
