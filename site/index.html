@@ -5,13 +5,91 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; media-src 'self'; font-src 'self'; connect-src https://api.github.com; object-src 'none'; base-uri 'self'; form-action 'self'">
   <meta name="referrer" content="no-referrer">
-  <title>Gemini PC MCP | Control your PC from Gemini</title>
-  <meta name="description" content="Control a Windows or Linux/X11 PC from Gemini. Open apps, edit files and run terminal commands through one open-source MCP server.">
-  <meta property="og:title" content="Gemini PC MCP">
-  <meta property="og:description" content="Control a Windows or Linux/X11 PC from Gemini. Open apps, edit files and run terminal commands through one open-source MCP server.">
+  <title>Gemini PC MCP - Windows and Linux MCP Server for Gemini</title>
+  <meta name="description" content="Open-source Windows and Linux/X11 MCP server to control your PC from Gemini on phone or web. Single Go binary for files, shell, screen capture, and UI control.">
+  <meta name="robots" content="index, follow, max-image-preview:large, max-video-preview:-1, max-snippet:-1">
+  <meta name="google-site-verification" content="hWJLq6eKZUIzclmAHW0_4-KzvlqfJoAcLh16cH16JRE">
+  <link rel="canonical" href="https://waddah0-0.github.io/gemini-pc-mcp/">
+  <meta property="og:site_name" content="Gemini PC MCP">
+  <meta property="og:url" content="https://waddah0-0.github.io/gemini-pc-mcp/">
+  <meta property="og:title" content="Gemini PC MCP - Windows and Linux MCP Server for Gemini">
+  <meta property="og:description" content="Open-source Windows and Linux/X11 MCP server to control your PC from Gemini on phone or web. Single Go binary for files, shell, screen capture, and UI control.">
   <meta property="og:type" content="website">
   <meta property="og:image" content="https://waddah0-0.github.io/gemini-pc-mcp/assets/demo-gemini.png">
+  <meta property="og:image:alt" content="Gemini controlling Calculator, Chrome, and Notepad on Windows via Gemini PC MCP">
   <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Gemini PC MCP - Windows and Linux MCP Server for Gemini">
+  <meta name="twitter:description" content="Open-source Windows and Linux/X11 MCP server to control your PC from Gemini on phone or web. Single Go binary for files, shell, screen capture, and UI control.">
+  <meta name="twitter:image" content="https://waddah0-0.github.io/gemini-pc-mcp/assets/demo-gemini.png">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        {
+          "@type": "SoftwareApplication",
+          "name": "Gemini PC MCP",
+          "alternateName": "gemini-pc-mcp",
+          "description": "Open-source Windows and Linux/X11 Model Context Protocol (MCP) server to control a PC from Gemini on phone or web, as well as ChatGPT, Claude, and local stdio MCP clients.",
+          "applicationCategory": "DeveloperApplication",
+          "operatingSystem": "Windows 10, Windows 11, Linux (X11)",
+          "softwareVersion": "0.4.0",
+          "url": "https://waddah0-0.github.io/gemini-pc-mcp/",
+          "downloadUrl": "https://github.com/Waddah0-0/gemini-pc-mcp/releases",
+          "codeRepository": "https://github.com/Waddah0-0/gemini-pc-mcp",
+          "license": "https://opensource.org/licenses/MIT",
+          "image": "https://waddah0-0.github.io/gemini-pc-mcp/assets/demo-gemini.png",
+          "isAccessibleForFree": true,
+          "offers": {
+            "@type": "Offer",
+            "price": "0",
+            "priceCurrency": "USD"
+          },
+          "author": {
+            "@type": "Person",
+            "name": "Waddah Ali",
+            "url": "https://github.com/Waddah0-0"
+          }
+        },
+        {
+          "@type": "FAQPage",
+          "mainEntity": [
+            {
+              "@type": "Question",
+              "name": "Which AI clients work with Gemini PC MCP?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Gemini PC MCP is built for Gemini on the web and mobile through a custom HTTPS MCP connector, and also works with ChatGPT remote MCP connectors, Claude Desktop over local stdio, Cursor, and other compatible MCP clients."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How does a Gemini request reach my PC?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Gemini sends requests through your own HTTPS tunnel (such as Tailscale Funnel, ngrok, or cloudflared) to the local server on 127.0.0.1:8765. The server checks the host allowlist, OAuth 2.1 bearer token, and tool policy before running any tool, with no relay server or telemetry."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "How do I pause or revoke Gemini PC MCP access?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Press physical Esc on Windows to cancel active tool calls immediately, pause access from the loopback-only dashboard at http://127.0.0.1:8765/ui or the Windows tray icon, or run gemini-pc-mcp revoke to invalidate all paired OAuth tokens."
+              }
+            },
+            {
+              "@type": "Question",
+              "name": "Which operating systems are supported?",
+              "acceptedAnswer": {
+                "@type": "Answer",
+                "text": "Published release archives support Windows 10/11 and Linux/X11 on x64 and ARM64 as a single Go binary with no Python, Node, or Docker required. Wayland desktop control and macOS are currently unsupported."
+              }
+            }
+          ]
+        }
+      ]
+    }
+  </script>
   <link rel="icon" href="assets/beacon.svg" type="image/svg+xml">
   <link rel="preload" href="assets/MonaSans.woff2" as="font" type="font/woff2" crossorigin>
   <script src="theme.js"></script>

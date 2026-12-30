@@ -6,7 +6,7 @@
 
 **Control your Windows or Linux/X11 PC from Gemini on your phone or in a browser.**
 
-[Get started](#how-to-use-it-gemini-web-and-mobile) · [Local clients](docs/local-clients.md) · [Tools](#tools-included-30-tools--3-resources) · [Security](#is-it-secure-where-does-your-data-go)
+[Website](https://waddah0-0.github.io/gemini-pc-mcp/) · [Get started](#how-to-use-it-gemini-web-and-mobile) · [Local clients](docs/local-clients.md) · [Tools](#tools-included-30-tools--3-resources) · [Security](#is-it-secure-where-does-your-data-go)
 
 [![Go 1.27+](https://img.shields.io/badge/go-1.27+-00ADD8?logo=go&logoColor=white)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
