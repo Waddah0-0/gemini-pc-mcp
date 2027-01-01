@@ -14,7 +14,7 @@
 [![Releases](https://img.shields.io/github/v/release/Waddah0-0/gemini-pc-mcp?color=2563eb)](https://github.com/Waddah0-0/gemini-pc-mcp/releases)
 [![Platforms: Windows and Linux/X11](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%2FX11-0078D4)](#platform-status--contributing)
 [![Gemini PC MCP on Glama](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Waddah0-0/gemini-pc-mcp)
-[![M8ven Score](https://m8ven.ai/badge/mcp/waddah0-0/gemini-pc-mcp)](https://m8ven.ai/mcp/waddah0-0/gemini-pc-mcp?s=readme)
+[![Listed on mcpservers.org](https://mcpservers.org/badge.svg)](https://mcpservers.org/servers/waddah0-0/gemini-pc-mcp)
 
 </div>
 
@@ -22,15 +22,10 @@ Gemini PC MCP runs on your PC as a single Go executable. Ask Gemini to open an a
 
 ## See it in action
 
-[Watch Gemini write a brief, paint *Midnight Lighthouse* and set it as the Windows wallpaper](site/media/self-promo.mp4).
-
-### Phone to Windows PC (side-by-side)
-
-https://github.com/user-attachments/assets/adea93e0-8f67-4427-93c3-ae07a679bf89
-
-### Desktop multi-app control and glowing screen border
-
-https://github.com/user-attachments/assets/87447992-0320-424f-8d01-abf7d97dbeda
+| Phone to Windows PC | Autonomous Paint & wallpaper | Linux/X11 desktop control |
+|---|---|---|
+| [![Watch: Controlling my Windows PC from the Gemini iPhone app](https://i.ytimg.com/vi/nL4iC4kOvQY/maxresdefault.jpg)](https://www.youtube.com/watch?v=nL4iC4kOvQY) | [![Watch: I let Gemini draw in MS Paint and set its own wallpaper](https://i.ytimg.com/vi/2wlM9zQ_J5M/maxresdefault.jpg)](https://www.youtube.com/watch?v=2wlM9zQ_J5M) | [![Watch: Gemini PC MCP now supports Linux](https://i.ytimg.com/vi/pRoJH_fT4Aw/maxresdefault.jpg)](https://www.youtube.com/watch?v=pRoJH_fT4Aw) |
+| [Watch on YouTube](https://www.youtube.com/watch?v=nL4iC4kOvQY) | [Watch on YouTube](https://www.youtube.com/watch?v=2wlM9zQ_J5M) | [Watch on YouTube](https://www.youtube.com/watch?v=pRoJH_fT4Aw) |
 
 ## What you can use it for
 
@@ -81,8 +76,7 @@ Recycle Bin, and lock my screen when you finish
 
 ## Is it secure? Where does your data go?
 
-> [!WARNING]
-> Treat this as remote access to your computer. **The default profile is `full`.** A connected client can request screenshots, read files and run commands with your user permissions. Anyone with access to your signed-in Gemini account may be able to use the connection.
+> **Warning:** Treat this as remote access to your computer. **The default profile is `full`.** A connected client can request screenshots, read files and run commands with your user permissions. Anyone with access to your signed-in Gemini account may be able to use the connection.
 
 - **What leaves your PC.** Gemini receives the tool results it requests. Screenshots can include API keys, private messages and unrelated windows. Hide sensitive content first. Request a specific window or region when possible. If Windows cannot capture a window directly, the fallback captures its desktop rectangle, which may include other apps.
 - **Network and storage.** The project operates no relay and collects no telemetry. Your tunnel provider carries remote traffic. The server records calls in a local audit log.
